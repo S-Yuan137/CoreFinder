@@ -934,7 +934,7 @@ def get_clusters_branches(overlaps: list["OverLap"]) -> dict[str, list["CoreTrac
         snap = overlap.snap
         for key, value in overlap.get_next_core().items():
             if len(value) == 1:
-                if value != (0,)
+                if value != (0,):
                     mappings[(snap, int(key))] = [(snap + 1, value[0])]
             elif len(value) > 1:
                 mappings[(snap, int(key))] = [(snap + 1, int(v)) for v in value]
