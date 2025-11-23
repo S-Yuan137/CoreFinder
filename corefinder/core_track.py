@@ -637,8 +637,8 @@ class OverLap:
                 elif len(next_index) > 1:
                     # find the index of 0 in the next core ID
                     bg = np.where(next_index == 0)[0]
-                    if ratio_1[bg] > 0.8:
-                        next_core[CoreID] = 0
+                    if ratio_1[bg] > 0.9:
+                        next_core[CoreID] = (0, )
                     else:
                         temp_less = next_index <= coreID_window
                         if np.all(temp_less):
@@ -934,7 +934,8 @@ def get_clusters_branches(overlaps: list["OverLap"]) -> dict[str, list["CoreTrac
         snap = overlap.snap
         for key, value in overlap.get_next_core().items():
             if len(value) == 1:
-                mappings[(snap, int(key))] = [(snap + 1, value[0])]
+                if value != (0,)
+                    mappings[(snap, int(key))] = [(snap + 1, value[0])]
             elif len(value) > 1:
                 mappings[(snap, int(key))] = [(snap + 1, int(v)) for v in value]
     # Analyze the mappings to get clusters and branches
