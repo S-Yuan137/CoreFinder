@@ -3,8 +3,8 @@ requires = ["setuptools>=64", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "corefinder"
-version = "0.5.2"
+name = "corefinder3d"
+version = "0.5.3"
 description = "A package for finding cores in 3D simulation data."
 authors = [
     {name = "Shibo Yuan", email = "shibo_yuan@outlook.com"}
