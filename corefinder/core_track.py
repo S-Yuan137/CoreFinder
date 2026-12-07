@@ -1,8 +1,21 @@
-import pickle
+"""Measure spatial overlap and build evolution tracks."""
+
+import logging
 import os
+import pickle
+from collections import defaultdict, deque
+from dataclasses import dataclass
+from numbers import Real
+from operator import index
+from typing import TYPE_CHECKING, NamedTuple
+
 import numpy as np
-from collections import deque, defaultdict
+
 from .core_finder import MaskCube, CoreCube
+
+if TYPE_CHECKING:
+    from matplotlib.cm import ScalarMappable
+    from matplotlib.collections import LineCollection, PathCollection
 
 
 def is_moving(next_overlap_tuple: tuple) -> int | None:
@@ -405,7 +418,9 @@ class CoreTrack:
         #
         file_list = []
         for snap, coreID in self.track:
-            if isinstance(coreID, int):
+            if isinstance(coreID, (float, np.floating)) and coreID.is_integer():
+                coreID = int(coreID)
+            if isinstance(coreID, (int, np.integer)):
                 if coreID == 0:  # background, skip, normally it should be the last one in a track
                     break
                 formatted_file_name = file_name_format.format(snap=snap, coreID=coreID)
@@ -545,7 +560,7 @@ class CoreTrack:
             
             return (bounding_x, bounding_y, bounding_z), (out_lower_x, out_lower_y, out_lower_z)
         
-        bc_size, min_ref_bc = get_bounding_canvas_size(canvs3d_list, refpoints)
+        bc_size, min_ref_bc = get_bounding_canvas_size(canvs3d_list, refpoints, original_size)
         fixed_position_canvs3d_list = []
         for i, canvas in enumerate(canvs3d_list):
             temp_canvas = np.zeros(bc_size)
@@ -599,14 +614,38 @@ class CoreTrack:
 
 
 class OverLap:
-    def __init__(self, snap: int, files_path: str) -> None:
+    """Spatial overlap between a snapshot and its successor.
+
+    Parameters
+    ----------
+    snap : int
+        Index of the first snapshot.
+    files_path : str or path-like, optional
+        Path to a pickled spatial overlap dictionary.
+    overlap : dict, optional
+        In-memory dictionary returned by `SimCube.get_spatial_overlap`.
+        Supply either `files_path` or `overlap`.
+    """
+
+    def __init__(
+        self,
+        snap: int,
+        files_path: str | os.PathLike | None = None,
+        *,
+        overlap: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None,
+    ) -> None:
+        if (files_path is None) == (overlap is None):
+            raise ValueError("Supply either files_path or overlap.")
         self.snap = snap
         self.files_path = files_path
+        self._source_overlap = overlap
         self.overlap = self.load_overlap()
 
     def load_overlap(
         self,
-    ) -> dict[int, dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]]]:
+    ) -> dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        if self.files_path is None:
+            return self._source_overlap
         with open(self.files_path, "rb") as f:
             overlap = pickle.load(f)
         return overlap
@@ -615,8 +654,8 @@ class OverLap:
         filtered_overlap = {}
         for CoreID, overlap_tuple in self.overlap.items():
             next_ID = overlap_tuple[0]
-            ratio_1 = overlap_tuple[1]
-            ratio_2 = overlap_tuple[2]
+            ratio_1 = overlap_tuple[1].copy()
+            ratio_2 = overlap_tuple[2].copy()
             ratio_1[ratio_1 <= negligible_ratio] = 0
             ratio_2[ratio_2 <= negligible_ratio] = 0
             negligible_indices = np.where((ratio_1 == 0) & (ratio_2 == 0))[0]
@@ -637,7 +676,7 @@ class OverLap:
                 elif len(next_index) > 1:
                     # find the index of 0 in the next core ID
                     bg = np.where(next_index == 0)[0]
-                    if ratio_1[bg] > 0.9:
+                    if np.any(ratio_1[bg] > 0.9):
                         next_core[CoreID] = (0, )
                     else:
                         temp_less = next_index <= coreID_window
@@ -818,7 +857,549 @@ def tracks_branch(
     return result
 
 
-def get_clusters_branches(overlaps: list["OverLap"]) -> dict[str, list["CoreTrack"]]:
+_VOXEL_CHUNK_SIZE = 2**18
+_Node = tuple[int, int]
+
+
+@dataclass(frozen=True)
+class Footprint:
+    """A labeled mask on a periodic grid before its integer XYZ displacement.
+
+    Parameters
+    ----------
+    component_id : int
+        Positive label, unique within one snapshot.
+    voxel_indices : ndarray
+        One-dimensional C-order flat indices into the original grid.
+    refpoint, shape : tuple[int, int, int]
+        Origin and extents of the mask's periodic bounding box in XYZ
+        order. Overlap uses the indices directly. The box describes their
+        source region for callers that also use spatial crops.
+    displacement : tuple[int, int, int], optional
+        Integer displacement to apply to the indices and box origin.
+    """
+
+    component_id: int
+    voxel_indices: np.ndarray
+    refpoint: tuple[int, int, int]
+    shape: tuple[int, int, int]
+    displacement: tuple[int, int, int] = (0, 0, 0)
+
+    @classmethod
+    def from_mask(cls, component_id, mask, refpoint, grid_shape):
+        """Create a sparse footprint from a boolean mask on a periodic grid.
+
+        Parameters
+        ----------
+        component_id : int
+            Positive label, unique within its snapshot.
+        mask : ndarray of bool
+            Three-dimensional local mask with axes in XYZ order.
+        refpoint : tuple[int, int, int]
+            XYZ coordinates of the mask origin in the periodic grid.
+        grid_shape : tuple[int, int, int]
+            Full grid extents in XYZ order.
+
+        Returns
+        -------
+        Footprint
+            Flat C-order grid indices for the true mask voxels. The
+            indices retain the order in which the true voxels were found.
+        """
+        mask = np.asarray(mask)
+        if mask.ndim != 3 or mask.dtype.kind != "b":
+            raise ValueError("mask must be a three-dimensional boolean array in XYZ order.")
+        grid_shape, _, index_dtype = _grid_layout(grid_shape)
+        refpoint = _xyz_integers(refpoint, "refpoint")
+        offset = tuple(origin % width - width for origin, width in zip(refpoint, grid_shape))
+        coords = (np.argwhere(mask) + offset) % grid_shape
+        flat = np.ravel_multi_index(coords.T, grid_shape)
+        return cls(component_id, flat.astype(index_dtype), refpoint, mask.shape)
+
+
+class OverlapCounts(NamedTuple):
+    """Destination labels, overlap ratios, and their voxel counts.
+
+    Attributes
+    ----------
+    target_ids : ndarray
+        One-dimensional array of destination labels with an intersection.
+        Label zero denotes background.
+    source_ratios, target_ratios : ndarray
+        Intersection divided by the source or respective destination size.
+    intersections : ndarray
+        Number of shared voxels for each destination, in `target_ids` order.
+    source_size : int
+        Number of distinct voxels in the displaced source footprint.
+    target_sizes : ndarray
+        Number of distinct voxels in each intersecting destination.
+    """
+
+    target_ids: np.ndarray
+    source_ratios: np.ndarray
+    target_ratios: np.ndarray
+    intersections: np.ndarray
+    source_size: int
+    target_sizes: np.ndarray
+
+
+def _xyz_integers(values, name):
+    """Normalize a three-element XYZ vector of Python or NumPy integers."""
+    try:
+        values = tuple(index(value) for value in values)
+    except TypeError as error:
+        raise ValueError(f"{name} must contain three integers in XYZ order.") from error
+    if len(values) != 3:
+        raise ValueError(f"{name} must contain three integers in XYZ order.")
+    return values
+
+
+def _grid_layout(grid_shape):
+    """Validate grid extents and choose the smallest supported index dtype."""
+    grid_shape = _xyz_integers(grid_shape, "grid_shape")
+    if min(grid_shape) < 1:
+        raise ValueError("grid_shape must contain three positive integers.")
+    grid_size = grid_shape[0] * grid_shape[1] * grid_shape[2]
+    if grid_size > np.iinfo(np.intp).max:
+        raise ValueError("Grid size exceeds the NumPy index range.")
+    index_dtype = np.uint32 if grid_size - 1 <= np.iinfo(np.uint32).max else np.uint64
+    return grid_shape, grid_size, index_dtype
+
+
+def _translated_voxels(indices, displacement, grid_shape, index_dtype):
+    """Return sorted, unique C-order indices after a periodic XYZ shift."""
+    indices = indices.astype(index_dtype, copy=False)
+    if not any(displacement):
+        for start in range(1, indices.size, _VOXEL_CHUNK_SIZE):
+            chunk = indices[start - 1 : start + _VOXEL_CHUNK_SIZE]
+            if np.any(chunk[1:] <= chunk[:-1]):
+                return np.unique(indices)
+        return indices
+
+    shifted = np.empty(indices.size, dtype=index_dtype)
+    offsets = tuple(step % width - width for step, width in zip(displacement, grid_shape))
+    for start in range(0, indices.size, _VOXEL_CHUNK_SIZE):
+        chunk = slice(start, start + _VOXEL_CHUNK_SIZE)
+        coords = np.unravel_index(indices[chunk], grid_shape)
+        moved = tuple(
+            (coord + offset) % width for coord, offset, width in zip(coords, offsets, grid_shape)
+        )
+        shifted[chunk] = np.ravel_multi_index(moved, grid_shape)
+    return np.unique(shifted)
+
+
+def _prepare_footprints(footprints, grid_shape, grid_size, index_dtype):
+    """Validate labels and flatten each footprint's displaced membership."""
+    prepared = {}
+    for footprint in footprints:
+        label = int(footprint.component_id)
+        if label <= 0 or label != footprint.component_id or label in prepared:
+            raise ValueError("Footprint labels must be positive and unique within a snapshot.")
+        indices = np.asarray(footprint.voxel_indices)
+        if indices.ndim != 1 or indices.dtype.kind not in "iu" or (
+            indices.size and (indices.min() < 0 or int(indices.max()) >= grid_size)
+        ):
+            raise ValueError("Footprint indices must be a one-dimensional integer array within the grid.")
+        displacement = _xyz_integers(footprint.displacement, "displacement")
+        prepared[label] = _translated_voxels(indices, displacement, grid_shape, index_dtype)
+    return prepared
+
+
+def _destination_index(destination, index_dtype):
+    """Order destination voxel indices alongside their corresponding labels."""
+    labels = list(destination)
+    sizes = [destination[label].size for label in labels]
+    if not labels or not any(sizes):
+        return labels, sizes, np.empty(0, dtype=index_dtype), np.empty(0, dtype=np.intp)
+    positions = np.concatenate(list(destination.values()))
+    owner_dtype = np.min_scalar_type(len(labels) - 1)
+    owners = np.repeat(np.arange(len(labels), dtype=owner_dtype), sizes)
+    order = np.argsort(positions, kind="stable")
+    return labels, sizes, positions[order], owners[order]
+
+
+def _overlap_counts(indices, positions, owners, destination_overlaps):
+    """Count destination memberships and unoccupied voxels in one source."""
+    result = defaultdict(int)
+    for start in range(0, indices.size, _VOXEL_CHUNK_SIZE):
+        chunk = indices[start : start + _VOXEL_CHUNK_SIZE]
+        offsets = np.searchsorted(positions, chunk)
+        if positions.size:
+            np.minimum(offsets, positions.size - 1, out=offsets)
+            matched = positions[offsets] == chunk
+            offsets = offsets[matched]
+            labels, counts = np.unique(owners[offsets], return_counts=True)
+            for label, count in zip(labels.tolist(), counts.tolist()):
+                result[label] += count
+            if destination_overlaps:
+                ends = np.searchsorted(positions, chunk[matched], side="right")
+                for i in np.flatnonzero(ends > offsets + 1):
+                    for label in owners[offsets[i] + 1 : ends[i]].tolist():
+                        result[label] += 1
+        else:
+            offsets = offsets[:0]
+        result[-1] += chunk.size - offsets.size
+    return result
+
+
+def compute_overlap(source, destination, grid_shape):
+    """Compute exact directional overlap ratios without a grid-sized label array.
+
+    Parameters
+    ----------
+    source, destination : iterable of Footprint
+        Earlier predicted and later actual masks. Memberships from separate
+        objects are counted independently.
+    grid_shape : tuple[int, int, int]
+        Original periodic grid in XYZ order.
+
+    Returns
+    -------
+    dict[int, OverlapCounts]
+        Sorted destination labels and both ratios for each occupied source
+        label. Background is label zero and uses the complement of the union
+        of destination masks. Counts and denominators are in native voxels.
+    """
+    grid_shape, grid_size, index_dtype = _grid_layout(grid_shape)
+    source = _prepare_footprints(source, grid_shape, grid_size, index_dtype)
+    destination = _prepare_footprints(destination, grid_shape, grid_size, index_dtype)
+    labels, sizes, positions, owners = _destination_index(destination, index_dtype)
+    union_size = int(bool(positions.size))
+    for start in range(1, positions.size, _VOXEL_CHUNK_SIZE):
+        end = min(start + _VOXEL_CHUNK_SIZE, positions.size)
+        union_size += np.count_nonzero(positions[start:end] != positions[start - 1 : end - 1])
+    labels.append(0)
+    sizes.append(grid_size - union_size)
+    label_dtype = np.uint64 if max(labels) > np.iinfo(np.int64).max else np.int64
+
+    result = {}
+    for label, indices in sorted(source.items()):
+        if indices.size == 0:
+            continue
+        counts = _overlap_counts(indices, positions, owners, union_size < positions.size)
+        ordered = sorted((i for i, count in counts.items() if count), key=labels.__getitem__)
+        intersections = np.array([counts[i] for i in ordered], dtype=np.int64)
+        target_sizes = np.array([sizes[i] for i in ordered], dtype=np.int64)
+        result[label] = OverlapCounts(
+            np.array([labels[i] for i in ordered], dtype=label_dtype),
+            intersections / indices.size,
+            intersections / target_sizes,
+            intersections,
+            indices.size,
+            target_sizes,
+        )
+    return result
+
+
+def project_clump_branches(branches, core_nodes):
+    """Keep the core states of clump paths and retain temporal gaps.
+
+    Parameters
+    ----------
+    branches : mapping
+        Group names mapped to lists of paths of (snapshot, component ID)
+        tuples. Components that enclose cores use the same ID as their core.
+    core_nodes : iterable of tuple[int, int]
+        The (snapshot, component ID) pairs that contain a core.
+
+    Returns
+    -------
+    dict
+        Groups of nonempty projected paths. Input order and duplicate paths
+        are retained.
+    """
+    core_nodes = set(core_nodes)
+    projected = {}
+    for name, paths in branches.items():
+        kept_paths = [[node for node in path if node in core_nodes] for path in paths]
+        kept_paths = [path for path in kept_paths if path]
+        if kept_paths:
+            projected[name] = kept_paths
+    return projected
+
+
+def branches_heads(branches, *, min_frames=1):
+    """Select starts that never occur later on a path in the same group.
+
+    Parameters
+    ----------
+    branches : mapping
+        Group names mapped to lists of paths of (snapshot, component ID)
+        tuples, ordered in time.
+    min_frames : int, optional
+        Minimum number of distinct snapshots in a qualifying path.
+
+    Returns
+    -------
+    list of tuple[int, int]
+        Unique heads, sorted by snapshot and component ID.
+    """
+    if index(min_frames) < 1:
+        raise ValueError("min_frames must be a positive integer.")
+    heads = set()
+    for paths in branches.values():
+        interior = {node for path in paths for node in path[1:]}
+        heads.update(
+            (int(path[0][0]), int(path[0][1]))
+            for path in paths
+            if path and path[0] not in interior and len({node[0] for node in path}) >= min_frames
+        )
+    return sorted(heads)
+
+
+def _parent_nodes(children):
+    """Index the incoming edges of a directed graph."""
+    parents = defaultdict(list)
+    for parent, descendants in children.items():
+        for child in descendants:
+            parents[child].append(parent)
+    return parents
+
+
+def _connected_groups(nodes, children, parents):
+    """Yield weakly connected groups in the order encountered in nodes."""
+    neighbors = defaultdict(set)
+    for node in nodes:
+        for neighbor in (*children.get(node, ()), *parents.get(node, ())):
+            neighbors[node].add(neighbor)
+            neighbors[neighbor].add(node)
+    visited = set()
+    for node in nodes:
+        if node in visited:
+            continue
+        group = []
+        pending = deque([node])
+        visited.add(node)
+        while pending:
+            current = pending.popleft()
+            group.append(current)
+            for neighbor in neighbors[current]:
+                if neighbor not in visited:
+                    visited.add(neighbor)
+                    pending.append(neighbor)
+        yield group
+
+
+def _rooted_paths(group, children, parents):
+    """Yield paths from the roots to the leaves of a connected DAG group."""
+    for root in group:
+        if root in parents:
+            continue
+        pending = [(root,)]
+        while pending:
+            path = pending.pop()
+            descendants = children.get(path[-1])
+            if descendants:
+                pending.extend((*path, child) for child in reversed(tuple(descendants)))
+            else:
+                yield path
+
+
+def _exceeds_path_limit(group, children, parents, limit):
+    """Count complete paths up to the point where the group's limit is exceeded."""
+    paths_below = {}
+    root_paths = 0
+    for node in reversed(sorted(group)):
+        descendants = children.get(node)
+        count = sum(paths_below[child] for child in descendants) if descendants else 1
+        # Every node in a finite DAG is reachable from at least one root.
+        if count > limit:
+            return True
+        paths_below[node] = count
+        if node not in parents:
+            root_paths += count
+            if root_paths > limit:
+                return True
+    return False
+
+
+def _project_track_edges(group, children, chosen):
+    """Connect chosen states that have only omitted states between them."""
+    projected = {}
+    first_chosen = {}
+    for node in reversed(sorted(group)):
+        descendants = children.get(node, ())
+        if len(descendants) == 1:
+            targets = first_chosen[next(iter(descendants))]
+        else:
+            targets = frozenset().union(*(first_chosen[child] for child in descendants))
+        if node in chosen:
+            if targets:
+                projected[node] = targets
+            first_chosen[node] = frozenset((node,))
+        else:
+            first_chosen[node] = targets
+    return projected
+
+
+def _track_segments(nodes, children, parents):
+    """Partition edges into chains between roots, splits, merges and leaves."""
+    for node in nodes:
+        descendants = children.get(node, ())
+        incoming = parents.get(node, ())
+        if not incoming and not descendants:
+            yield (node,)
+        if len(incoming) == len(descendants) == 1:
+            continue
+        for child in descendants:
+            path = [node, child]
+            following = children.get(child, ())
+            while len(parents[child]) == len(following) == 1:
+                child = next(iter(following))
+                path.append(child)
+                following = children.get(child, ())
+            yield tuple(path)
+
+
+class TrackGraph:
+    """Directed acyclic graph of (snapshot, component ID) states.
+
+    Register isolated states with `add_snapshot`. Use `add_overlaps` to
+    connect states when their predicted and actual masks sufficiently overlap.
+    """
+
+    def __init__(self):
+        self._nodes: set[_Node] = set()
+        self._children: dict[_Node, set[_Node]] = defaultdict(set)
+
+    def add_snapshot(self, snap, ids):
+        """Register a snapshot's states, including isolated ones.
+
+        Parameters
+        ----------
+        snap : int
+            Snapshot number.
+        ids : iterable of int
+            Component IDs. Only positive labels represent tracked objects.
+        """
+        snap = index(snap)
+        nodes = {(snap, index(label)) for label in ids if label > 0}
+        self._nodes.update(nodes)
+
+    def add_overlaps(self, snap, next_snap, result, threshold, allowed_source=None, allowed_target=None):
+        """Add edges where either directional overlap exceeds the threshold.
+
+        Parameters
+        ----------
+        snap, next_snap : int
+            Snapshot numbers in increasing order.
+        result : mapping
+            Source label mapped to an `OverlapCounts` or a tuple with
+            destination labels, source ratios and destination ratios as its
+            first three entries. The entries are aligned one-dimensional arrays.
+        threshold : float
+            Ratio cutoff between zero and one. Only ratios strictly greater
+            than the cutoff can create an edge.
+        allowed_source, allowed_target : iterable of int, optional
+            Include edges only for labels in these collections. Nonpositive
+            labels do not create graph nodes.
+        """
+        snap, next_snap = index(snap), index(next_snap)
+        if next_snap <= snap:
+            raise ValueError("The target snapshot must follow the source snapshot.")
+        if not 0 <= threshold <= 1:
+            raise ValueError("Overlap threshold must be between zero and one.")
+        allowed_source = set(allowed_source) if allowed_source is not None else None
+        allowed_target = set(allowed_target) if allowed_target is not None else None
+        edges = []
+        for label, row in result.items():
+            if label <= 0 or (allowed_source is not None and label not in allowed_source):
+                continue
+            targets, ratios_1, ratios_2 = map(np.asarray, row[:3])
+            if targets.ndim != 1 or targets.shape != ratios_1.shape or targets.shape != ratios_2.shape:
+                raise ValueError("Destination labels and ratios must be aligned one-dimensional arrays.")
+            accepted = (ratios_1 > threshold) | (ratios_2 > threshold)
+            node = (snap, index(label))
+            for target in targets[accepted]:
+                if target <= 0 or (allowed_target is not None and target not in allowed_target):
+                    continue
+                edges.append((node, (next_snap, index(target))))
+        for node, next_node in edges:
+            self._nodes.update((node, next_node))
+            self._children[node].add(next_node)
+
+    def get_clusters_branches(self, selected_nodes=None, *, max_paths=None):
+        """Return connected groups and rooted paths.
+
+        Parameters
+        ----------
+        selected_nodes : iterable of tuple[int, int], optional
+            (Snapshot, component ID) states to keep. Established paths are
+            projected onto these states, retaining gaps.
+        max_paths : int, optional
+            Positive limit on the number of unprojected root-to-leaf paths
+            to enumerate per group. Above the limit, return chains between
+            roots, splits, merges and leaves. None enumerates all paths.
+
+        Returns
+        -------
+        clusters : dict
+            Group names mapped to sorted nodes. Isolated states form their
+            own groups.
+        branches : dict
+            Branch group names mapped to sorted paths or chains. In either
+            form, consecutive states describe the same directed links.
+            Chains record each link once and include any isolated states.
+        """
+        if max_paths is not None:
+            max_paths = index(max_paths)
+            if max_paths < 1:
+                raise ValueError("max_paths must be a positive integer.")
+        selected = None if selected_nodes is None else {tuple(map(int, node)) for node in selected_nodes}
+        parents = _parent_nodes(self._children)
+        clusters = {}
+        branches = {}
+        for group in _connected_groups(sorted(self._nodes), self._children, parents):
+            chosen = set(group) if selected is None else selected.intersection(group)
+            if not chosen:
+                continue
+            group_num = len(clusters)
+            if (max_paths is not None and len(group) > 1
+                    and _exceeds_path_limit(group, self._children, parents, max_paths)):
+                logging.getLogger(__name__).warning(
+                    "Track group %d (%d states) exceeds %d root-to-leaf paths. Writing chains of causal links.",
+                    group_num, len(chosen), max_paths,
+                )
+                children = self._children
+                chain_parents = parents
+                if len(chosen) != len(group):
+                    children = _project_track_edges(group, self._children, chosen)
+                    chain_parents = _parent_nodes(children)
+                paths = _track_segments(chosen, children, chain_parents)
+            else:
+                paths = set()
+                for path in _rooted_paths(group, self._children, parents):
+                    projected = tuple(node for node in path if node in chosen)
+                    if projected:
+                        paths.add(projected)
+            clusters[f"cluster{group_num}"] = sorted(chosen)
+            branches[f"branches_in_cluster{group_num}"] = [
+                list(path) for path in sorted(paths, key=lambda path: (len(path), path))
+            ]
+        return clusters, branches
+
+    def get_heads(self, min_frames=2, selected_nodes=None):
+        """Return heads of sufficiently long paths.
+
+        Parameters
+        ----------
+        min_frames : int, optional
+            Minimum number of distinct snapshots in a qualifying path.
+        selected_nodes : iterable of tuple[int, int], optional
+            States to keep when projecting the established paths.
+
+        Returns
+        -------
+        list of tuple[int, int]
+            Unique (snapshot, component ID) pairs sorted in time.
+        """
+        _, branches = self.get_clusters_branches(selected_nodes)
+        return branches_heads(branches, min_frames=min_frames)
+
+
+def get_clusters_branches(
+    overlaps: list["OverLap"],
+) -> tuple[dict[str, list[tuple[int, int]]], dict[str, list[list[tuple[int, int]]]]]:
     """
     Get the clusters and branches from the overlaps.
 
@@ -829,119 +1410,218 @@ def get_clusters_branches(overlaps: list["OverLap"]) -> dict[str, list["CoreTrac
 
     Returns
     -------
-    branches : dict[str, list[CoreTrack]]
-        A dictionary of branches. The key is the branch name, and the value is
-        a list of CoreTrack objects.
+    clusters : dict
+        Cluster names mapped to lists of (snapshot, core ID) nodes.
+    branches : dict
+        Cluster branch names mapped to lists of paths through the nodes.
     """
-    def analyze_mappings(mappings):
-        # Step 1: Process mappings into children and parents
-        children = defaultdict(list)
-        parents = defaultdict(list)
-        for key, value in mappings.items():
-            if isinstance(value, list):
-                vals = value
-            else:
-                vals = [value]
-            children[key].extend(vals)
-            for v in vals:
-                parents[v].append(key)
-        
-        # Step 2: Collect all nodes
-        nodes = set()
-        nodes.update(children.keys())
-        for vs in children.values():
-            nodes.update(vs)
-        nodes.update(parents.keys())
-        for ps in parents.values():
-            nodes.update(ps)
-        nodes = list(nodes)
-        
-        # Step 3: Build undirected graph adjacency list
-        undirected = defaultdict(set)
-        for node in nodes:
-            # Add children as neighbors
-            for child in children.get(node, []):
-                undirected[node].add(child)
-                undirected[child].add(node)
-            # Add parents as neighbors
-            for parent in parents.get(node, []):
-                undirected[node].add(parent)
-                undirected[parent].add(node)
-        
-        # Step 4: Find connected components (clusters) using BFS
-        visited = set()
-        clusters = []
-        for node in nodes:
-            if node not in visited:
-                queue = [node]
-                visited.add(node)
-                cluster = []
-                while queue:
-                    current = queue.pop(0)
-                    cluster.append(current)
-                    for neighbor in undirected[current]:
-                        if neighbor not in visited:
-                            visited.add(neighbor)
-                            queue.append(neighbor)
-                clusters.append(cluster)
-        
-        # Step 5 & 6: Process each cluster to find roots and paths
-        result_clusters = {}
-        result_branches_in_cluster = {}
-        for i, cluster in enumerate(clusters):
-            cluster_set = set(cluster)
-            # Find root nodes in the cluster
-            roots = []
-            for node in cluster:
-                is_root = True
-                for parent in parents.get(node, []):
-                    if parent in cluster_set:
-                        is_root = False
-                        break
-                if is_root:
-                    roots.append(node)
-            # Generate paths from each root
-            paths = []
-            for root in roots:
-                stack = [(root, [root])]
-                while stack:
-                    current_node, current_path = stack.pop()
-                    # Get children in the cluster
-                    children_in_cluster = []
-                    for child in children.get(current_node, []):
-                        if child in cluster_set:
-                            children_in_cluster.append(child)
-                    if not children_in_cluster:
-                        paths.append(current_path)
-                    else:
-                        for child in reversed(children_in_cluster):  # To maintain order as per example
-                            # Check if child is not already in path to avoid cycles
-                            if child not in current_path:
-                                stack.append((child, current_path + [child]))
-            # Prepare cluster's nodes in sorted order for readability
-            sorted_cluster = sorted(cluster)
-            # Sort paths for consistent output
-            sorted_paths = sorted(paths, key=lambda x: (len(x), x))
-            # Format the result entry
-            result_clusters[f"cluster{i}"] = sorted_cluster
-            result_branches_in_cluster[f"branches_in_cluster{i}"] = sorted_paths
-        
-        return result_clusters, result_branches_in_cluster
-    # Convert overlaps to mappings
-    mappings = {}
+    children = {}
     for overlap in overlaps:
         overlap.filter_overlap(0.01)
         snap = overlap.snap
-        for key, value in overlap.get_next_core().items():
-            if len(value) == 1:
-                if value != (0,):
-                    mappings[(snap, int(key))] = [(snap + 1, value[0])]
-            elif len(value) > 1:
-                mappings[(snap, int(key))] = [(snap + 1, int(v)) for v in value]
-    # Analyze the mappings to get clusters and branches
-    clusters, branches_in_cluster = analyze_mappings(mappings)
-    return clusters, branches_in_cluster
-    
+        for label, targets in overlap.get_next_core().items():
+            if not len(targets) or (len(targets) == 1 and targets == (0,)):
+                continue
+            children[(snap, int(label))] = [
+                (snap + 1, target if len(targets) == 1 else int(target)) for target in targets
+            ]
+
+    # Keep the historical cluster order for consumers of pickled branches.
+    parents = _parent_nodes(children)
+    nodes = set()
+    nodes.update(children.keys())
+    for descendants in children.values():
+        nodes.update(descendants)
+    nodes.update(parents.keys())
+    for ancestors in parents.values():
+        nodes.update(ancestors)
+    clusters = {}
+    branches = {}
+    for group_num, group in enumerate(_connected_groups(list(nodes), children, parents)):
+        paths = sorted(_rooted_paths(group, children, parents), key=lambda path: (len(path), path))
+        clusters[f"cluster{group_num}"] = sorted(group)
+        branches[f"branches_in_cluster{group_num}"] = [list(path) for path in paths]
+    return clusters, branches
+
+
+class TrackPlotArtists(NamedTuple):
+    """Collections for regular links, transition links, points, and colorbars."""
+
+    lines: "LineCollection | None"
+    transitions: "LineCollection | None"
+    points: "PathCollection | None"
+    mappable: "ScalarMappable | None"
+
+
+def _progenitor_transition(source, target):
+    """Recognize a link from a native progenitor tuple to an observed state."""
+    return (
+        isinstance(source, tuple) and len(source) == 4
+        and isinstance(target, tuple) and len(target) == 3
+        and isinstance(source[2], Real) and isinstance(target[2], Real)
+        and source[2] < 0 < target[2]
+    )
+
+
+def plot_colorful_tracks(
+    ax,
+    tracks,
+    x_dict,
+    y_dict,
+    color_dict=None,
+    excluded=None,
+    *,
+    cmap="viridis",
+    clims=None,
+    color_scale="linear",
+    norm=None,
+    show_points=True,
+    line_kwargs=None,
+    transition_kwargs=None,
+    scatter_kwargs=None,
+    is_transition=None,
+):
+    """Plot the distinct links and states of grouped evolution branches.
+
+    Parameters
+    ----------
+    ax : matplotlib.axes.Axes
+        Target axes. Set their scales, labels, and limits as needed.
+    tracks : mapping
+        Cluster keys mapped to sequences of ordered paths, as in
+        ``evolution_track_info.pickle``. Nodes are hashable state IDs, and
+        each consecutive pair on a path describes a directed link.
+    x_dict, y_dict : mapping
+        Scalar coordinates keyed by state ID. States with missing or
+        nonfinite coordinates are omitted along with links touching them.
+    color_dict : mapping, optional
+        Scalar values keyed by state ID. Markers use the value at the state
+        and each half of a colored link takes the value of its endpoint.
+        When supplied, omit states with missing or invalid color values.
+    excluded : mapping, optional
+        Truthy entries exclude a state and its incident links. A missing
+        entry leaves the state visible.
+    cmap : str or matplotlib.colors.Colormap, optional
+        Colormap used with ``color_dict``.
+    clims : tuple of float, optional
+        Lower and upper color limits in the original units of ``color_dict``.
+        By default, use the range of visible state values.
+    color_scale : {"linear", "log10", "log2"}, optional
+        Color normalization. Either logarithmic base gives the same mapping
+        of colors over a fixed range and uses positive values.
+    norm : matplotlib.colors.Normalize, optional
+        Custom normalization in place of ``color_scale`` and ``clims``.
+    show_points : bool, optional
+        Draw one marker per visible state, including isolated states.
+    line_kwargs : dict, optional
+        Styling passed to `matplotlib.collections.LineCollection` for links.
+    transition_kwargs : dict, optional
+        Overrides to the link style for progenitor-to-observed transitions.
+        These links default to a dashed linestyle.
+    scatter_kwargs : dict, optional
+        Styling passed to ``ax.scatter`` for markers. When ``color_dict`` is
+        supplied, it controls marker colors and link colors.
+    is_transition : callable, optional
+        Predicate called with the source and target IDs of a link. By default,
+        a four-item native tuple with a negative component ID followed by a
+        three-item tuple with a positive ID is treated as a transition.
+
+    Returns
+    -------
+    TrackPlotArtists
+        ``lines``, ``transitions`` and ``points`` are the respective added
+        collections or None when absent. ``mappable`` can be passed to
+        ``ax.figure.colorbar`` when scalar colors are available.
+
+    Notes
+    -----
+    Removing a state leaves a break in the original path. Shared links are
+    drawn once across branches and groups, including at splits and merges.
+    """
+    from matplotlib.cm import ScalarMappable
+    from matplotlib.collections import LineCollection
+    from matplotlib.colors import LogNorm, Normalize
+
+    if color_scale not in ("linear", "log10", "log2"):
+        raise ValueError(f"Unknown color_scale: {color_scale!r}.")
+    if norm is not None and clims is not None:
+        raise ValueError("Specify either norm or clims.")
+    if norm is None:
+        norm_class = Normalize if color_scale == "linear" else LogNorm
+        if clims is None:
+            norm = norm_class()
+        else:
+            low, high = clims
+            if not np.isfinite((low, high)).all() or low > high or (norm_class is LogNorm and low <= 0):
+                raise ValueError("clims must be finite and ordered, with positive limits for a log scale.")
+            norm = norm_class(vmin=low, vmax=high)
+
+    nodes = {}
+    edges = {}
+    for branches in tracks.values():
+        for path in branches:
+            nodes.update(dict.fromkeys(path))
+            edges.update(dict.fromkeys(zip(path, path[1:])))
+
+    excluded = {} if excluded is None else excluded
+    keys = [node for node in nodes if not excluded.get(node, False)]
+    coordinates = np.asarray([(x_dict.get(node), y_dict.get(node)) for node in keys], dtype=float).reshape(-1, 2)
+    visible = np.isfinite(coordinates).all(axis=1)
+    colors = mappable = None
+    if color_dict is not None:
+        colors = np.asarray([color_dict.get(node) for node in keys], dtype=float)
+        visible &= np.isfinite(colors)
+        if isinstance(norm, LogNorm):
+            visible &= colors > 0
+        if visible.any():
+            mappable = ScalarMappable(norm=norm, cmap=cmap)
+            mappable.set_array(colors[visible])
+            mappable.autoscale_None()
+
+    positions = {keys[i]: i for i in np.flatnonzero(visible)}
+    is_transition = _progenitor_transition if is_transition is None else is_transition
+    ordinary, transitions = [], []
+    for source, target in edges:
+        if source != target and source in positions and target in positions:
+            links = transitions if is_transition(source, target) else ordinary
+            links.append((positions[source], positions[target]))
+
+    def draw_links(links, style):
+        if not links:
+            return None
+        indices = np.asarray(links, dtype=np.intp)
+        segments = coordinates[indices]
+        if mappable is None:
+            if "color" not in style:
+                style.setdefault("colors", "C0")
+        else:
+            style.update(cmap=mappable.cmap, norm=mappable.norm)
+            midpoints = 0.5 * segments[:, 0] + 0.5 * segments[:, 1]
+            segments = np.repeat(segments, 2, axis=0)
+            segments[::2, 1] = midpoints
+            segments[1::2, 0] = midpoints
+        collection = LineCollection(segments, **style)
+        if mappable is not None:
+            collection.set_array(colors[indices].ravel())
+        return ax.add_collection(collection)
+
+    line_style = {"linewidths": 1.5, **(line_kwargs or {})}
+    transition_style = {**line_style, "linestyles": "dashed", **(transition_kwargs or {})}
+    lines = draw_links(ordinary, line_style)
+    transition_lines = draw_links(transitions, transition_style)
+    points = None
+    if show_points and positions:
+        point_style = {"s": 12, "zorder": 3, **(scatter_kwargs or {})}
+        if mappable is not None:
+            point_style.pop("color", None)
+            point_style.update(c=colors[visible], cmap=mappable.cmap, norm=mappable.norm)
+        elif "c" not in point_style:
+            point_style.setdefault("color", "C0")
+        points = ax.scatter(*coordinates[visible].T, **point_style)
+    if lines is not None or transition_lines is not None or points is not None:
+        ax.autoscale_view()
+    return TrackPlotArtists(lines, transition_lines, points, mappable)
+
 
 if __name__ == "__main__":
     # ================= Test CoreTrack =================

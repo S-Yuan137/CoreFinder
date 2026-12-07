@@ -1,0 +1,62 @@
+# Fixed-mass core evolution on the original ZEUS-MP grid.
+[io-control]
+# Input and output paths are relative to this file.
+# Use a glob, a list of paths, or a table mapping snapshot numbers to paths.
+snapshots = "../snapshots/hdfaa.*"
+# snapshot_range = [42, 45] # Inclusive snapshot numbers
+# For one snapshot, set snapshots = "../snapshots/hdfaa.042".
+output = "../runs/core_2msun"
+seed = 1234 # Simulation identifier in the output
+
+[output]
+type = "core" # core, clump, or core_and_clump (writes cores/ and clumps/)
+core_has_extra_datasets = true # Save velocity, magnetic, and extra fields for cores and their progenitors
+clump_has_extra_datasets = false # Save the same fields for clumps and their progenitors only when enabled
+
+[input-hdf5-array]
+# Axis order in the HDF5 datasets. XYZ is the default and keeps axes in place.
+# The ZEUS-MP snapshots used in the examples store arrays in ZYX order.
+axis_order = "zyx"
+density_dataset = "gas_density"
+velocity_datasets = ["i_velocity", "j_velocity", "k_velocity"] # X, Y, Z in length_unit/time_unit
+magnetic_datasets = ["i_mag_field", "j_mag_field", "k_mag_field"] # X, Y, Z in the input magnetic units
+time_dataset = "time" # Snapshot time in time_unit, used for both tracing directions
+extra_datasets = ["grav_pot"] # Additional HDF5 fields to crop, in their input units
+
+[physics-info]
+# CoreFinder and core_stats keep the input units. Apply unit conversions
+# when analyzing the results.
+length_unit = "pc"
+time_unit = "Myr"
+density_unit = "Msun/pc^3"
+pixel_size = 0.005 # length_unit per original grid cell
+
+[finder-criteria]
+density_threshold = 530.48151 # Clump threshold in density_unit
+target_mass = 2.0 # Core mass in density_unit * length_unit^3, Msun in this example
+mass_tolerance = 0.05 # Fraction of target_mass
+min_clump_voxels = 1000 # Minimum member count on the working grid. Set to 1 to consider all components.
+index_clump_id_criteria = "volume" # Rank by decreasing "volume" or "mass" after the size cut
+top_k_clumps = 0 # Keep this many clumps per snapshot after the size cut. 0 keeps all eligible clumps.
+connectivity = 6
+block_size = [1, 1, 1] # Original cells per bin in XYZ order
+
+[cores-in-clump]
+multiple_cores_per_clump = false # Find one fixed-mass core near each selected clump's density peak
+
+[forward-tracing]
+overlap_core_threshold = 0.1 # Shared fraction of either core's volume
+overlap_clump_threshold = 0.1 # Shared fraction of either clump's volume
+
+[backward-tracing]
+single_head = false # Whether a single-snapshot track can start backward tracing
+gaussian_sigma = 2.0 # Pixels on the original grid
+max_voxels = 64_000_000 # Cells in the traced box on the original grid
+tracers_per_cell = 1 # Cell-centre tracing. Larger values set the mean at the head.
+# Trilinear interpolation of cell-centred velocities in multi-particle mode.
+interpolate_velocity = false
+
+[compute]
+workers = 4
+debug_level = 0 # 1 writes dense label arrays for inspection
+component_storage = "indices" # indices or less_data

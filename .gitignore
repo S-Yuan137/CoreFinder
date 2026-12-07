@@ -1,0 +1,27 @@
+# Ignore everything
+*
+
+# Unignore specific files or directories
+!.gitignore
+!corefinder/
+!corefinder/*.py
+!README.md
+!LICENSE
+!requirements.txt
+!setup.py
+!pyproject.toml
+!MANIFEST.in
+!.github/
+!.github/workflows/
+!.github/workflows/release.yml
+!examples/
+!examples/*.toml
+!examples/nest_core.py
+!examples/paper_replay.py
+!examples/run_corefinder.py
+!tests/
+!tests/unit/
+!tests/unit/test_*.py
+!tests/core_snap042id001.pickle
+!tests/load_core.py
+!tests/evolution_history_tracks.pickle

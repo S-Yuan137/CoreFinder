@@ -2,11 +2,319 @@ import numpy as np
 import cc3d
 import h5py
 import pickle
+import re
+from contextlib import ExitStack
+from dataclasses import dataclass
+from itertools import product
+from math import isfinite, prod
+from numbers import Real
+from os import fspath
+from pathlib import Path
 from skimage.measure import block_reduce
-from skimage.morphology import remove_small_holes
-from scipy.ndimage import gaussian_filter
+from scipy.ndimage import find_objects, gaussian_filter, map_coordinates
 from typing import Callable
 from . import core_stats
+
+
+_LABEL_CHUNK_SIZE = 2**22
+
+
+def h5_axis_permutation(axis_order: str) -> tuple[int, int, int]:
+    """Return the transpose axes that convert a stored 3D field to XYZ order.
+
+    Parameters
+    ----------
+    axis_order : str
+        Names of the three stored dimensions, in order from axis 0 to axis 2.
+        Use a lowercase permutation of ``"xyz"``. For example, ``"zyx"``
+        specifies Z on axis 0 and X on axis 2, as in ZEUS-MP output.
+
+    Returns
+    -------
+    tuple of int
+        Three indices to pass to `numpy.transpose`. ``"xyz"`` returns
+        ``(0, 1, 2)`` and leaves the axis order unchanged.
+
+    Notes
+    -----
+    The order is supplied by the caller. Neither the array shape nor its
+    memory layout identifies which physical coordinate each axis represents.
+    """
+    if not isinstance(axis_order, str) or sorted(axis_order) != list("xyz"):
+        raise ValueError("axis_order must be a permutation of 'xyz'.")
+    return tuple(axis_order.index(axis) for axis in "xyz")
+
+
+def _read_snapshot_field(path, dataset_name, axis_order):
+    """Load a named field, applying the declared axis order to a spatial array.
+
+    Parameters
+    ----------
+    path : str or path-like
+        HDF5 snapshot path.
+    dataset_name : str
+        Dataset path within the snapshot.
+    axis_order : str or None
+        Stored spatial order. ``None`` requests the historical reversal of
+        all array axes. Scalar and one-dimensional fields keep their order.
+
+    Returns
+    -------
+    numpy.ndarray
+        Loaded field, with a three-dimensional spatial field in XYZ order.
+    """
+    axes = None if axis_order is None else h5_axis_permutation(axis_order)
+    with h5py.File(path, "r") as file:
+        field = file[dataset_name][...]
+    if axes is None:
+        return field.transpose()
+    if field.ndim < 2:
+        return field
+    if field.ndim != 3:
+        raise ValueError("axis_order applies to three-dimensional spatial fields.")
+    return field.transpose(axes)
+
+
+def _periodic_slices(refpoint, shape, original_shape):
+    """Split a periodic XYZ box into contiguous intervals on each axis.
+
+    Parameters
+    ----------
+    refpoint, shape : sequence of int
+        Start coordinates and nonnegative extents in XYZ order. Coordinates
+        and extents can cross a boundary more than once.
+    original_shape : sequence of int
+        Three positive periods of the original grid, in XYZ order.
+
+    Returns
+    -------
+    list of list of tuple
+        For each axis, pairs of slices into the output box and original grid.
+    """
+    intervals = []
+    for origin, length, period in zip(refpoint, shape, original_shape):
+        offset = origin % period
+        start = 0
+        splits = []
+        while start < length:
+            count = min(length - start, period - offset)
+            splits.append((slice(start, start + count), slice(offset, offset + count)))
+            start += count
+            offset = 0
+        intervals.append(splits)
+    return intervals
+
+
+def _read_h5_subcube(dataset, refpoint, shape, axes, original_shape):
+    """Read a periodic XYZ box from a stored HDF5 field by contiguous slices.
+
+    Parameters
+    ----------
+    dataset : h5py.Dataset
+        Open nonempty three-dimensional dataset in its file's storage order.
+    refpoint, shape : sequence of int
+        Start coordinates and nonnegative lengths of the requested XYZ box.
+    axes : tuple of int
+        Storage-to-XYZ transpose axes from `h5_axis_permutation`.
+    original_shape : sequence of int
+        Full XYZ grid shape, used to check the dataset and wrap coordinates.
+
+    Returns
+    -------
+    numpy.ndarray
+        The requested XYZ subcube with the dataset's dtype.
+    """
+    if not isinstance(dataset, h5py.Dataset):
+        raise ValueError("A subcube requires an HDF5 dataset.")
+    if any(not isinstance(axis, (int, np.integer)) for axis in axes) or tuple(sorted(axes)) != (0, 1, 2):
+        raise ValueError("axes must permute 0, 1, and 2 from storage order to XYZ.")
+    if (
+        dataset.ndim != 3
+        or not all(dataset.shape)
+        or tuple(dataset.shape[axis] for axis in axes) != tuple(original_shape)
+    ):
+        raise ValueError(f"Dataset {dataset.name!r} must have the nonempty original cube shape in XYZ order.")
+    if (
+        len(refpoint) != 3 or len(shape) != 3
+        or any(not isinstance(n, (int, np.integer)) for n in (*refpoint, *shape))
+        or any(n < 0 for n in shape)
+    ):
+        raise ValueError("An XYZ subcube requires three integer coordinates and three nonnegative lengths.")
+
+    # Read the wrapped box as HDF5 slices so memory scales with the box.
+    data = np.empty(shape, dtype=dataset.dtype)
+    from_xyz = np.argsort(axes)
+    for slab in product(*_periodic_slices(refpoint, shape, original_shape)):
+        target, source = zip(*slab)
+        storage_slices = tuple(source[axis] for axis in from_xyz)
+        data[target] = dataset[storage_slices].transpose(axes)
+    return data
+
+
+def _iter_tag_boxes(tagged_volume):
+    """Yield candidate search boxes for the nonzero labels of an XYZ volume.
+
+    Parameters
+    ----------
+    tagged_volume : numpy.ndarray
+        Three-dimensional label array. Zero is background.
+
+    Yields
+    ------
+    label : scalar
+        Label represented by the box.
+    box : tuple of slice
+        XYZ bounds containing the label. Sparse or noninteger labels fall
+        back to the full cube to avoid a lookup table indexed by label.
+    """
+    if tagged_volume.dtype.kind in "bui":
+        max_tag = tagged_volume.max(initial=0)
+        if max_tag <= min(tagged_volume.size, 1_000_000) and (
+            tagged_volume.dtype.kind != "i" or tagged_volume.min(initial=0) >= 0
+        ):
+            if max_tag == 0:
+                return
+            # Let SciPy scan a contiguous view of a ZEUS volume in memory order.
+            reverse_axes = tagged_volume.flags.f_contiguous and not tagged_volume.flags.c_contiguous
+            ordered = tagged_volume.T if reverse_axes else tagged_volume
+            for tag, box in enumerate(find_objects(ordered, max_label=int(max_tag)), start=1):
+                if box is not None:
+                    yield tag, box[::-1] if reverse_axes else box
+            return
+
+    # Accept external tags with sparse, large IDs without sizing a table by max_tag.
+    full_box = tuple(slice(0, length) for length in tagged_volume.shape)
+    for tag in np.unique(tagged_volume):
+        if tag != 0:
+            yield tag, full_box
+
+
+def _remap_labels(labels, foreground, mapping):
+    """Replace foreground labels in place using their integer indices.
+
+    Parameters
+    ----------
+    labels : numpy.ndarray
+        Integer label array matching the shape and memory order of foreground.
+    foreground : numpy.ndarray of bool
+        Contiguous mask of the cells to replace.
+    mapping : numpy.ndarray
+        One-dimensional mapping from old to new labels.
+    """
+    flat = labels.ravel(order="K")
+    foreground = foreground.ravel(order="K")
+    for start in range(0, flat.size, _LABEL_CHUNK_SIZE):
+        chunk = flat[start : start + _LABEL_CHUNK_SIZE]
+        selected = np.flatnonzero(foreground[start : start + _LABEL_CHUNK_SIZE])
+        chunk[selected] = mapping[chunk[selected]]
+
+
+def _tag_binary_cube(binary_cube, periodic, out_dtype=None, *, connectivity=6):
+    """Label connected foreground voxels on a possibly periodic XYZ grid.
+
+    Parameters
+    ----------
+    binary_cube : numpy.ndarray of bool
+        Three-dimensional foreground mask in XYZ order.
+    periodic : bool or sequence of bool
+        Whether opposite faces touch along each XYZ axis.
+    out_dtype : numpy.dtype or None, optional
+        Unsigned integer label dtype. The labeling backend selects it when
+        omitted.
+    connectivity : {6, 18, 26} or numpy.ndarray of bool, optional
+        Neighbor count or centered, symmetric 3-by-3-by-3 stencil.
+
+    Returns
+    -------
+    labels : numpy.ndarray
+        Integer label array with zero for background.
+    num_labels : int
+        Number of foreground components.
+    """
+    if not (binary_cube.flags.c_contiguous or binary_cube.flags.f_contiguous):
+        # Match cc3d's scan order when its input needs a contiguous copy.
+        binary_cube = np.ascontiguousarray(binary_cube)
+    if isinstance(connectivity, (int, np.integer)):
+        labels, num_labels = cc3d.connected_components(
+            binary_cube,
+            connectivity=connectivity,
+            out_dtype=out_dtype,
+            return_N=True,
+        )
+        labels = labels.reshape(binary_cube.shape, order="A")
+        stencil_radius = {6: 1, 18: 2, 26: 3}[connectivity]
+        offsets = (
+            offset for offset in product((-1, 0, 1), repeat=3)
+            if offset > (0, 0, 0) and sum(map(abs, offset)) <= stencil_radius
+        )
+    else:
+        from scipy.ndimage import label
+
+        if out_dtype is None:
+            out_dtype = np.min_scalar_type(max(2**16 - 1, binary_cube.size))
+        labels = np.empty_like(binary_cube, dtype=out_dtype, order="K")
+        num_labels = label(binary_cube, structure=connectivity, output=labels)
+        offsets = (
+            tuple(offset) for offset in np.argwhere(connectivity) - 1
+            if tuple(offset) > (0, 0, 0)
+        )
+
+    if np.ndim(periodic) == 0:
+        periodic = (bool(periodic),) * 3
+    if not any(periodic) or num_labels <= 1:
+        return labels, num_labels
+
+    # The open labels already connect the interior. Add only edges that
+    # wrap on at least one axis, including shifted edges for diagonal stencils.
+    parents = {}
+
+    def find(label):
+        while label in parents:
+            parent = parents[label]
+            if parent in parents:
+                parents[label] = parents[parent]
+            label = parents[label]
+        return label
+
+    for offset in offsets:
+        intervals = []
+        for step, wraps in zip(offset, periodic):
+            if step == 0:
+                intervals.append([(slice(None), slice(None), False)])
+                continue
+            interior = (slice(None, -1), slice(1, None))
+            boundary = (slice(-1, None), slice(0, 1))
+            if step < 0:
+                interior = interior[::-1]
+                boundary = boundary[::-1]
+            axis = [(*interior, False)]
+            if wraps:
+                axis.append((*boundary, True))
+            intervals.append(axis)
+
+        for slab in product(*intervals):
+            source, destination, crossed_boundary = zip(*slab)
+            if not any(crossed_boundary):
+                continue
+            first, last = labels[source], labels[destination]
+            touch = (first != 0) & (last != 0) & (first != last)
+            pairs = np.unique(np.stack((first[touch], last[touch]), axis=1), axis=0)
+            for first_label, last_label in pairs.tolist():
+                left, right = find(first_label), find(last_label)
+                if left != right:
+                    parents[max(left, right)] = min(left, right)
+
+    if parents:
+        merged = np.fromiter(parents, dtype=np.intp, count=len(parents))
+        roots = np.fromiter(map(find, parents), dtype=np.intp, count=len(parents))
+        mapping = np.ones(num_labels + 1, dtype=labels.dtype)
+        mapping[0] = 0
+        mapping[merged] = 0
+        np.cumsum(mapping, dtype=labels.dtype, out=mapping)
+        mapping[merged] = mapping[roots]
+        _remap_labels(labels, binary_cube, mapping)
+        num_labels -= len(parents)
+    return labels, num_labels
 
 
 class DataCube:
@@ -89,6 +397,45 @@ class DataCube:
                     print(f"Data {arg}: {getattr(self, arg)}")
                 else:
                     pass  # other keywords are not valid until in derived class
+
+
+@dataclass(eq=False)
+class TracerParticles:
+    """Transient positions for current-velocity backward tracing.
+
+    Parameters
+    ----------
+    positions : array_like
+        Nonempty array with shape ``(n_particles, 3)``. Coordinates are in
+        original-grid pixels in XYZ order, with integer cell centers.
+
+    Notes
+    -----
+    Coordinates are unwrapped, so a particle can cross the periodic boundary
+    without splitting the cloud across the domain. Keep the same state for
+    successive calls on the returned predecessor cubes.
+    """
+
+    positions: np.ndarray
+
+    def __post_init__(self):
+        positions = np.asarray(self.positions)
+        if (
+            positions.ndim != 2 or positions.shape[1] != 3 or not positions.size
+            or positions.dtype.kind not in "iuf" or not np.isfinite(positions).all()
+        ):
+            raise ValueError("Tracer positions must be a nonempty, finite (n_particles, 3) XYZ array.")
+        self.positions = positions.astype(np.float64, copy=False)
+
+
+def _tracer_cell_indices(rounded):
+    """Convert rounded XYZ tracer coordinates to integer cell indices."""
+    if not np.isfinite(rounded).all():
+        raise ValueError("The tracer coordinates must be finite.")
+    int_bound = np.iinfo(np.intp).max + 1
+    if (rounded < -int_bound).any() or (rounded >= int_bound).any():
+        raise ValueError("The tracer coordinates are out of range.")
+    return rounded.astype(np.intp)
 
 
 class MaskCube(DataCube):
@@ -417,17 +764,30 @@ class MaskCube(DataCube):
                 new_coord[i] += original_cube_shape[i]
         return tuple(new_coord)
 
-    def load_one_h5_data(self, dataset_name, file_load_path=None):
-        # warnings.warn(
-        #     "This method may involve multiple loading of the same file. ",
-        #     "Consider using load_snap_h5_data method.",
-        #     "If have to use, be cautious.",
-        # )
+    def load_one_h5_data(self, dataset_name, file_load_path=None, *, axis_order=None):
+        """Load one HDF5 dataset from the snapshot associated with this cube.
+
+        Parameters
+        ----------
+        dataset_name : str
+            Dataset path within the HDF5 file.
+        file_load_path : str or path-like, optional
+            Snapshot path. Defaults to this cube's source file.
+        axis_order : str, optional
+            Spatial order in the file. Defaults to the order recorded in
+            ``phyinfo``. Older cubes without this metadata use historical
+            axis reversal (ZYX for 3D fields).
+
+        Returns
+        -------
+        numpy.ndarray
+            Complete dataset. Three-dimensional spatial fields use XYZ order.
+        """
         if file_load_path is None:
             file_load_path = self.file_load_path
-        with h5py.File(file_load_path, "r") as f:
-            dataset = f[dataset_name][...].T
-        return dataset
+        if axis_order is None:
+            axis_order = self.phyinfo.get("axis_order")
+        return _read_snapshot_field(file_load_path, dataset_name, axis_order)
 
     def _update_data(self, new_data: np.ndarray, new_ROI: np.ndarray):
         if new_data.shape != new_ROI.shape:
@@ -501,29 +861,20 @@ class MaskCube(DataCube):
             the new mask corresponding to the new threhsold
         """
 
-        tag_cube = cc3d.connected_components(
-            density_cube >= new_threshold,
-            out_dtype=np.uint64,
-            connectivity=6,
-            periodic_boundary=True,
-        )
         locate_method = kargs.get("locate_method", "peak density")
-        if locate_method == "center of mass":
-            pass
-        elif locate_method == "peak density":
-            peak_coord_in_subcube = np.array(
-                np.unravel_index(np.argmax(self._data), self._data.shape)
-            )
-            peak_coord = peak_coord_in_subcube + np.array(
-                self.refpoints[self._get_threshold_of_largest_subcube()]
-            )
-            for i in range(3):
-                if peak_coord[i] >= self.original_shape[i]:
-                    peak_coord[i] -= self.original_shape[i]
-            peak_coord = tuple(peak_coord)
-            seed_tag = tag_cube[peak_coord]
-        new_mask = tag_cube == seed_tag
-        return new_mask
+        if locate_method != "peak density":
+            raise ValueError(f"Unsupported locate method: {locate_method!r}")
+        if density_cube.shape != tuple(self.original_shape):
+            raise ValueError("The density cube must have the original shape.")
+
+        peak = np.unravel_index(np.argmax(self._data), self._data.shape)
+        refpoint = self.refpoints[self._get_threshold_of_largest_subcube()]
+        seed = tuple((np.asarray(peak) + refpoint) % self.original_shape)
+        binary_cube = density_cube >= new_threshold
+        if not binary_cube[seed]:
+            raise ValueError("The seed is below the new density threshold.")
+        tag_cube, _ = _tag_binary_cube(binary_cube, periodic=True)
+        return tag_cube == tag_cube[seed]
 
     def dump(self, file_path: str):
         """
@@ -534,94 +885,84 @@ class MaskCube(DataCube):
 
     @staticmethod
     def get_subcube_from_rawcube(
-        refpoint: tuple[int | np.int64] | np.ndarray,
-        shape: tuple[int | np.int64],
+        refpoint: tuple[int, int, int] | np.ndarray,
+        shape: tuple[int, int, int] | np.ndarray,
         original_cube: np.ndarray,
         periodic_boundary: bool = True,
     ) -> np.ndarray:
-        """get the subcube data from the original cube (raw cube).
+        """Extract an XYZ box from a three-dimensional NumPy array.
 
         Parameters
         ----------
-        refpoint : tuple
-            the reference point of the subcube
-        shape : tuple
-            the shape of the subcube
-        original_cube : np.ndarray
-            the original cube
+        refpoint : sequence of int
+            Three start coordinates in XYZ order. With periodic boundaries,
+            the start may lie outside the original grid.
+        shape : sequence of int
+            Three nonnegative extents in XYZ order.
+        original_cube : numpy.ndarray
+            The original three-dimensional array in XYZ order.
         periodic_boundary : bool, optional
-            whether to consider the periodic boundary, by default True
+            Wrap coordinates along each axis when True (the default).
 
         Returns
         -------
-        subcube_data : np.ndarray
-            the subcube data from the original cube
+        numpy.ndarray
+            The requested box in XYZ order. A nonwrapping crop is a view.
         """
-        if len(shape) != 3 or len(refpoint) != 3:
-            raise ValueError("The shape must be a tuple of 3 elements.")
-        subcube_lower = np.array(refpoint)
-        # the start point should between 0 and original_cube.shape -1
+        if original_cube.ndim != 3 or len(shape) != 3 or len(refpoint) != 3:
+            raise ValueError("The cube, shape, and reference point must be 3D.")
+        if not all(isinstance(i, (int, np.integer)) for i in (*refpoint, *shape)):
+            raise ValueError("The shape and reference point must contain integers.")
+        if any(n < 0 for n in shape):
+            raise ValueError("The subcube shape cannot be negative.")
+        lower = tuple(map(int, refpoint))
+        bounds = original_cube.shape
         if periodic_boundary:
-            for i in range(3):
-                if subcube_lower[i] < 0:
-                    subcube_lower[i] += original_cube.shape[i]
-                elif subcube_lower[i] >= original_cube.shape[i]:
-                    subcube_lower[i] -= original_cube.shape[i]
-        else:
-            for i in range(3):
-                if subcube_lower[i] < 0 or subcube_lower[i] >= original_cube.shape[i]:
-                    raise ValueError(
-                        f"The start point {subcube_lower[i]} is out of the raw cube."
-                    )
-        
-        subcube_upper = subcube_lower + np.array(shape)
-        over_bound_axis = [subcube_upper[i] > original_cube.shape[i] for i in range(3)]
-        if not periodic_boundary and np.any(over_bound_axis):
+            if not all(bounds):
+                raise ValueError("A periodic cube cannot have an empty axis.")
+            lower = tuple(lo % bound for lo, bound in zip(lower, bounds))
+        elif any(not 0 <= lo < bound for lo, bound in zip(lower, bounds)):
+            raise ValueError("The start point is out of the raw cube.")
+
+        upper = tuple(lo + int(length) for lo, length in zip(lower, shape))
+        if all(hi <= bound for hi, bound in zip(upper, bounds)):
+            return original_cube[tuple(slice(lo, hi) for lo, hi in zip(lower, upper))]
+        if not periodic_boundary:
             raise ValueError("The bounding box is out of the raw cube.")
-        for axis, over_bound in enumerate(over_bound_axis):
-            if over_bound:
-                original_cube = np.roll(original_cube, -subcube_lower[axis], axis=axis)
-                subcube_upper[axis] = np.array(shape)[axis]
-                subcube_lower[axis] = 0
-        subcube_data = original_cube[
-            subcube_lower[0] : subcube_upper[0],
-            subcube_lower[1] : subcube_upper[1],
-            subcube_lower[2] : subcube_upper[2],
-        ]
-        return subcube_data
+        indices = [np.arange(lo, hi) % bound for lo, hi, bound in zip(lower, upper, bounds)]
+        return original_cube[np.ix_(*indices)]
 
     def get_specific_subcube(
         self,
         threshold: float,
         original_cube: np.ndarray = None,
         dataset_name: str = None,
+        *,
+        axis_order: str | None = None,
     ) -> np.ndarray:
-        """
-        get the specific subcube data by the threshold.
+        """Read the periodic box of the mask identified by a threshold.
 
         Parameters
         ----------
         threshold : float
-            the threshold to get the subcube
-        original_cube : np.ndarray, optional
-            the raw datacube, by default None
+            Key of the stored mask defining the box.
+        original_cube : numpy.ndarray, optional
+            Original 3D field in XYZ order. Takes precedence over `dataset_name`.
         dataset_name : str, optional
-            dataset name in original hdf5 file, by default None
+            HDF5 dataset in this cube's source file.
+        axis_order : str, optional
+            HDF5 storage order. Defaults to the order in ``phyinfo`` or
+            historical ZEUS ZYX. NumPy inputs already use XYZ.
 
         Returns
         -------
-        subcube
-            the subcube data by the threshold
+        numpy.ndarray
+            The unmasked data in the requested box in XYZ order.
 
         Notes
         -----
-        This function is expected to be used to get the the data besides the
-        density, like the velocity, B-field, etc. Hence,
-        - The original_cube is preferred to be provided.
-        - Either original_cube or dataset_name must be provided.
-        - If both original_cube and dataset_name are provided, the
-        original_cube will be used.
-
+        Supply `original_cube` or `dataset_name`. For HDF5 inputs, only the
+        subcube slices are read from the file.
         """
         if threshold not in self.thresholds:
             raise ValueError("The threshold is not in the thresholds.")
@@ -629,21 +970,79 @@ class MaskCube(DataCube):
         shape = self.masks[threshold].shape
         if original_cube is None and dataset_name is None:
             raise ValueError("Either original_cube or dataset_name must be provided.")
-        elif original_cube is None and dataset_name is not None:
-            print("Warning: Try to find the original cube, which may be slow.")
-            original_cube = self.load_one_h5_data(
-                dataset_name, file_load_path=self.file_load_path
-            )
-        elif original_cube is not None and dataset_name is not None:
+        if original_cube is None:
+            if axis_order is None:
+                axis_order = self.phyinfo.get("axis_order", "zyx")
+            axes = h5_axis_permutation(axis_order)
+            with h5py.File(self.file_load_path, "r") as snapshot:
+                dataset = snapshot[dataset_name]
+                if not isinstance(dataset, h5py.Dataset) or dataset.ndim != 3 or not all(dataset.shape):
+                    raise ValueError(f"Dataset {dataset.name!r} must be a nonempty 3D cube.")
+                original_shape = tuple(dataset.shape[axis] for axis in axes)
+                return _read_h5_subcube(dataset, refpoint, shape, axes, original_shape)
+        if dataset_name is not None:
             print(
                 "Warning: Both original_cube and dataset_name are provided. "
                 "The original_cube will be used."
             )
-        elif original_cube is not None and dataset_name is None:
-            pass
         return MaskCube.get_subcube_from_rawcube(
             refpoint, shape, original_cube, periodic_boundary=True
         )
+
+    def seed_tracers(self, threshold, tracers_per_cell, *, seed=0):
+        """Initialize density-weighted passive particles inside a stored mask.
+
+        Parameters
+        ----------
+        threshold : float
+            Key of the stored core or clump mask.
+        tracers_per_cell : int
+            Mean number of particles per occupied mask cell. The total is
+            this value times the number of occupied cells. Individual cell
+            counts are apportioned in proportion to nonnegative densities.
+        seed : int or numpy.random.SeedSequence, optional
+            Seed for reproducible, uniform random positions within each cell.
+
+        Returns
+        -------
+        TracerParticles
+            Positions in original-grid XYZ pixels. Keep this object and pass
+            it to each current-velocity step in the backward sequence.
+        """
+        if (
+            isinstance(tracers_per_cell, (bool, np.bool_))
+            or not isinstance(tracers_per_cell, (int, np.integer))
+            or tracers_per_cell < 1
+        ):
+            raise ValueError("tracers_per_cell must be a positive integer.")
+        if threshold not in self.masks:
+            raise ValueError("The threshold is not in the thresholds.")
+        local = np.argwhere(self.masks[threshold])
+        if not local.size:
+            raise ValueError("The mask must contain at least one voxel.")
+        density = self.data(threshold, return_data_type="subcube")[tuple(local.T)]
+        if density.dtype.kind not in "buif":
+            raise ValueError("Tracer seeding requires real density values.")
+        density = density.astype(np.float64, copy=False)
+        peak = density.max()
+        if not np.isfinite(density).all() or (density < 0).any() or peak == 0:
+            raise ValueError("Tracer seeding requires finite, nonnegative density and positive total mass.")
+
+        budget = len(local) * int(tracers_per_cell)
+        if budget > np.iinfo(np.intp).max // (3 * np.dtype(np.float64).itemsize):
+            raise ValueError("The requested number of tracers exceeds the addressable array size.")
+        weights = density / peak
+        shares = weights * (budget / weights.sum())
+        counts = shares.astype(np.intp)
+        extra = budget - int(counts.sum())
+        if extra:
+            order = np.argsort(counts - shares, kind="stable")
+            counts[order[:extra]] += 1
+
+        centers = local + np.asarray(self.refpoints[threshold])
+        positions = np.repeat(centers.astype(np.float64), counts, axis=0)
+        positions += np.random.default_rng(seed).random(positions.shape) - 0.5
+        return TracerParticles(positions)
 
     def get_previous_structure(
         self,
@@ -666,6 +1065,12 @@ class MaskCube(DataCube):
                 The enlarge region of the previous structure, by default 0.
             - gaussian_sigma: float, optional
                 The sigma of the Gaussian filter to smooth the mask, by default 2.
+            - previous_file_load_path: str or path-like, optional
+                Previous snapshot file. The default derives a ZEUS filename.
+            - axis_order, density_dataset, velocity_datasets, time_dataset:
+                HDF5 settings as in SimCube.load_h5_snapshot. Defaults select
+                ZEUS field names and the axis order recorded in ``phyinfo``.
+                Cubes without a recorded order use historical ZEUS ZYX.
 
 
         Notes
@@ -676,106 +1081,262 @@ class MaskCube(DataCube):
         original data (960^3). More details see the `predict_next_position` method in
         `SimCube` class.
         """
-        if threshold not in self.thresholds:
-            raise ValueError("The threshold is not in the thresholds.")
-
-        enlarge_region = kwargs.get("enlarge_region", 0)
-        gaussian_sigma = kwargs.get("gaussian_sigma", 2)
-        
-        # load previous data cube
-        def _previous_file_path(file_path):
-            # file_path = self.file_load_path in format of "/path/to/hdfaa.012"
-            # return "/path/to/hdfaa.011", note last is hdfaa.{snap:03d}
-            file_path = file_path.split(".")
-            file_path[-1] = f"{int(file_path[-1])-1:03d}"
-            return ".".join(file_path)
-
-        file_load_path = _previous_file_path(self.file_load_path)
-
-        # ! here the dataset name is hard coded, need to be changed
-
-        with h5py.File(file_load_path, "r") as f:
-            prev_den = f["gas_density"][...].T
-            prev_vx = f["i_velocity"][...].T
-            prev_vy = f["j_velocity"][...].T
-            prev_vz = f["k_velocity"][...].T
-            prev_t = f["time"][0]
-
-        assert prev_den.shape == prev_vx.shape == prev_vy.shape == prev_vz.shape
-        assert prev_den.shape == self.original_shape
-        mask = self.masks[threshold]
-        refpoint = self.refpoints[threshold]
-        # get coordinates of masked region ( true values in mask)
-        coord = np.argwhere(mask) + np.array(refpoint)
-        previous_coord = np.zeros_like(coord, dtype=np.float64)
-        for i, c in enumerate(coord):
-            # deal with periodic boundary
-            cx = c[0] if c[0] < self.original_shape[0] else c[0] - self.original_shape[0]
-            cy = c[1] if c[1] < self.original_shape[1] else c[1] - self.original_shape[1]
-            cz = c[2] if c[2] < self.original_shape[2] else c[2] - self.original_shape[2]
-            previous_coord[i] = coord[i] - time_step * np.array(
-                [
-                    prev_vx[cx, cy, cz],
-                    prev_vy[cx, cy, cz],
-                    prev_vz[cx, cy, cz],
-                ]
-            )
-        # prev_refpoint = (
-        #     int(np.round(np.min(previous_coord[:, 0]))),
-        #     int(np.round(np.min(previous_coord[:, 1]))),
-        #     int(np.round(np.min(previous_coord[:, 2]))),
-        # )
-        # prev_shape = (
-        #     int(np.round(np.max(previous_coord[:, 0]))) - prev_refpoint[0] + 1,
-        #     int(np.round(np.max(previous_coord[:, 1]))) - prev_refpoint[1] + 1,
-        #     int(np.round(np.max(previous_coord[:, 2]))) - prev_refpoint[2] + 1,
-        # )
-        min_values = np.min(previous_coord, axis=0)
-        max_values = np.max(previous_coord, axis=0)
-        min_rounded = np.round(min_values).astype(int) - enlarge_region
-        max_rounded = np.round(max_values).astype(int) + enlarge_region
-
-        prev_refpoint = np.array(min_rounded)
-        prev_shape = tuple(max_rounded - min_rounded + 1)
-        
-        prev_mask = np.zeros(prev_shape, dtype=np.float32)
-        previous_coord = np.round(previous_coord).astype(int)
-        for c in previous_coord:
-            prev_mask[tuple(c - np.array(prev_refpoint))] = 1.0
-        # increase the robustness by removing small holes
-        # it seems not necessary if the Gaussian filter is used
-        # prev_mask = remove_small_holes(prev_mask, area_threshold=64, out=prev_mask)
-        # refpoint should be between 0 and original_shape - 1
-        for i in range(3):
-            if prev_refpoint[i] < 0:
-                prev_refpoint[i] += self.original_shape[i]
-            elif prev_refpoint[i] >= self.original_shape[i]:
-                prev_refpoint[i] -= self.original_shape[i]
-        prev_data = MaskCube.get_subcube_from_rawcube(
-            prev_refpoint, prev_shape, prev_den, periodic_boundary=True
+        data, _, mask, refpoint, phyinfo, path, _ = self._trace_previous_region(
+            threshold, time_step, kwargs
         )
-        # smooth the data mask, consider to adjust the threshold
-        prev_mask = gaussian_filter(prev_mask, sigma=gaussian_sigma) > 0.1 
-        prev_mask = prev_mask.astype(bool)
-        # update phyinfo for previous structure, only update time, others keep the same
-        prev_phyinfo = self.phyinfo.copy()
-        prev_phyinfo["time"] = prev_t
-        
-        # ! Future work: add ROI
-        output = MaskCube(
-            prev_data,
-            np.ones_like(prev_mask, dtype=bool),
-            {threshold: prev_mask},
-            {threshold: tuple(prev_refpoint)},
-            internal_id=-int(
-                abs(self.internal_id)
-            ),  # negative internal_id for previous structure
-            snapshot=self.snapshot - 1,  # previous snapshot
-            phyinfo=prev_phyinfo,
-            file_load_path=file_load_path,
+        return MaskCube(
+            data,
+            None,
+            {threshold: mask},
+            {threshold: refpoint},
+            internal_id=-abs(int(self.internal_id)),
+            snapshot=None if self.snapshot is None else self.snapshot - 1,
+            phyinfo=phyinfo,
+            file_load_path=path,
             original_shape=self.original_shape,
         )
-        return output
+
+    def get_previous_structure_current_velocity(
+        self, threshold: float = 530.48151, time_step: float = 4, **kwargs
+    ) -> "MaskCube | None":
+        """Trace a stored structure backward using the current snapshot's velocity.
+
+        Parameters
+        ----------
+        threshold : float, optional
+            Threshold identifying the stored mask to trace.
+        time_step : float, optional
+            Multiplier that converts velocity to displacement in pixels.
+        **kwargs : dict
+            Snapshot format options as in `get_previous_structure`.
+            `extra_datasets` maps additional fields to previous snapshot HDF5
+            datasets. `max_box_voxels` limits the size of the output box.
+            Pass ``tracers`` from `seed_tracers` to carry continuous particle
+            positions through successive calls. They sample the containing
+            cell by default. Set ``interpolate_velocity=True`` to use
+            trilinear interpolation of velocity fields sampled at cell centers.
+
+        Returns
+        -------
+        MaskCube or None
+            The traced structure with previous-snapshot velocities for the
+            next step, or None when its box exceeds `max_box_voxels`.
+        """
+        traced = self._trace_previous_region(
+            threshold, time_step, kwargs, kwargs.get("extra_datasets"), current_velocity=True
+        )
+        if traced is None:
+            return None
+        data, extras, mask, refpoint, phyinfo, path, positions = traced
+        phyinfo.setdefault("head_node", (self.snapshot, self.internal_id))
+        previous = MaskCube(
+            data,
+            None,
+            {threshold: mask},
+            {threshold: refpoint},
+            internal_id=-abs(int(self.internal_id)),
+            snapshot=None if self.snapshot is None else self.snapshot - 1,
+            phyinfo=phyinfo,
+            file_load_path=path,
+            original_shape=self.original_shape,
+        )
+        previous._extra_data = extras
+        if positions is not None:
+            kwargs["tracers"].positions = positions
+        return previous
+
+    def _particle_velocities(self, positions, interpolate, velocity_fields, velocity_datasets, axes):
+        """Sample current velocity from the periodic box of the particle stencil."""
+        grid_shape = tuple(map(int, self.original_shape))
+        if interpolate:
+            cells = _tracer_cell_indices(np.floor(positions))
+        else:
+            cells = _tracer_cell_indices(np.floor(positions + 0.5))
+        lower = tuple(map(int, cells.min(axis=0)))
+        step_width = 2 if interpolate else 1
+        shape = tuple(
+            min(int(high) - lo + step_width, period)
+            for high, lo, period in zip(cells.max(axis=0), lower, grid_shape)
+        )
+
+        stored = getattr(self, "_extra_data", {})
+        refpoint = self.refpoints[self._get_threshold_of_largest_subcube()]
+        origin = tuple((lo - start) % period for lo, start, period in zip(lower, refpoint, grid_shape))
+        if interpolate:
+            coordinates = ((positions - lower) % grid_shape).T
+        else:
+            indices = tuple(((cells - lower) % grid_shape).T)
+
+        def sample(field):
+            if interpolate:
+                if field.dtype.kind == "f" and field.dtype.itemsize not in (4, 8):
+                    field = field.astype(np.float64)
+                return map_coordinates(field, coordinates, output=np.float64, order=1, mode="grid-wrap")
+            return field[indices]
+
+        if all(field in stored and stored[field].shape == self.shape for field in velocity_fields) and all(
+            start + size <= extent for start, size, extent in zip(origin, shape, self.shape)
+        ):
+            region = tuple(slice(start, start + size) for start, size in zip(origin, shape))
+            return np.column_stack([sample(stored[field][region]) for field in velocity_fields])
+
+        with h5py.File(self.file_load_path, "r") as snapshot:
+            return np.column_stack([
+                sample(_read_h5_subcube(snapshot[name], lower, shape, axes, grid_shape))
+                for name in velocity_datasets
+            ])
+
+    def _trace_previous_region(
+        self, threshold, time_step, options, extra_datasets=None, *, current_velocity=False
+    ):
+        """Sample a predecessor box and propagate its mask on a periodic grid.
+
+        Parameters
+        ----------
+        threshold : float
+            Key of the current mask in XYZ order.
+        time_step : float
+            Multiplier converting velocity to pixel displacement.
+        options : dict
+            Snapshot layout and tracing settings from `get_previous_structure`.
+        extra_datasets : dict of str to str, optional
+            Additional field names mapped to HDF5 dataset paths.
+        current_velocity : bool, optional
+            Evaluate velocity in the current frame when True. Otherwise use
+            previous-frame velocities, as in the legacy tracer.
+
+        Returns
+        -------
+        tuple or None
+            Data, additional fields, mask, XYZ reference point, metadata,
+            file path, and continuous particle positions or None. Return
+            None if the currentV box exceeds its limit.
+        """
+        if threshold not in self.masks:
+            raise ValueError("The threshold is not in the thresholds.")
+        tracers = options.get("tracers")
+        if tracers is None:
+            local = np.argwhere(self.masks[threshold])
+            if not local.size:
+                raise ValueError("The mask must contain at least one voxel.")
+            indices = tuple(local.T)
+        elif not current_velocity or not isinstance(tracers, TracerParticles):
+            raise ValueError("Only current-velocity tracing supports a TracerParticles state.")
+        interpolate = options.get("interpolate_velocity", False)
+        if tracers is not None and not isinstance(interpolate, (bool, np.bool_)):
+            raise ValueError("interpolate_velocity must be boolean.")
+
+        path = options.get("previous_file_load_path")
+        if path is None:
+            prefix, separator, suffix = fspath(self.file_load_path).rpartition(".")
+            if not separator or not suffix.isdigit():
+                raise ValueError("Provide previous_file_load_path for a non-ZEUS filename.")
+            path = f"{prefix}.{int(suffix) - 1:03d}"
+
+        axis_order = options.get("axis_order", self.phyinfo.get("axis_order", "zyx"))
+        axes = h5_axis_permutation(axis_order)
+        density_dataset = options.get("density_dataset", "gas_density")
+        velocity_datasets = options.get(
+            "velocity_datasets", ("i_velocity", "j_velocity", "k_velocity")
+        )
+        if (
+            not isinstance(velocity_datasets, (tuple, list))
+            or len(velocity_datasets) != 3
+            or not all(isinstance(name, str) for name in velocity_datasets)
+        ):
+            raise ValueError("velocity_datasets must specify three dataset names.")
+        time_dataset = options.get("time_dataset", "time")
+        enlarge = options.get("enlarge_region", 0)
+        if not isinstance(enlarge, (int, np.integer)) or enlarge < 0:
+            raise ValueError("enlarge_region must be a nonnegative integer.")
+        enlarge = int(enlarge)
+        sigma = options.get("gaussian_sigma", 2)
+        max_box_voxels = options.get("max_box_voxels") if current_velocity else None
+        if max_box_voxels is not None and (
+            isinstance(max_box_voxels, (bool, np.bool_))
+            or not isinstance(max_box_voxels, (int, np.integer))
+            or max_box_voxels <= 0
+        ):
+            raise ValueError("max_box_voxels must be a positive integer.")
+
+        refpoint = self.refpoints[threshold]
+        shape = self.masks[threshold].shape
+        original_shape = tuple(int(length) for length in self.original_shape)
+        velocity_fields = ("Vx", "Vy", "Vz")
+        previous_positions = None
+        with ExitStack() as files:
+            snapshot = None
+            stored = getattr(self, "_extra_data", {})
+            if tracers is not None:
+                velocities = self._particle_velocities(
+                    tracers.positions, interpolate, velocity_fields, velocity_datasets, axes
+                )
+            elif current_velocity and all(
+                field in stored and stored[field].shape == self.shape for field in velocity_fields
+            ):
+                origin = self._pixel_coordinate_in_subcube(refpoint)
+                region = tuple(slice(start, start + length) for start, length in zip(origin, shape))
+                velocities = np.column_stack([stored[field][region][indices] for field in velocity_fields])
+            else:
+                velocity_path = self.file_load_path if current_velocity else path
+                velocity_snapshot = files.enter_context(h5py.File(velocity_path, "r"))
+                velocities = np.column_stack([
+                    _read_h5_subcube(velocity_snapshot[name], refpoint, shape, axes, original_shape)[indices]
+                    for name in velocity_datasets
+                ])
+                if not current_velocity:
+                    snapshot = velocity_snapshot
+
+            if tracers is not None:
+                previous_positions = tracers.positions - np.multiply(velocities, time_step, dtype=np.float64)
+                previous = np.floor(previous_positions + 0.5)
+            elif current_velocity:
+                previous = local - time_step * velocities
+                previous += np.asarray(refpoint)
+                previous = np.rint(previous)
+            else:
+                previous = np.rint(local + np.asarray(refpoint) - time_step * velocities)
+            previous = _tracer_cell_indices(previous)
+            lower = tuple(int(value) - enlarge for value in previous.min(axis=0))
+            prev_shape = tuple(
+                int(value) - start + enlarge + 1 for value, start in zip(previous.max(axis=0), lower)
+            )
+            if max_box_voxels is not None and prod(prev_shape) > int(max_box_voxels):
+                return None
+            prev_refpoint = tuple(start % length for start, length in zip(lower, original_shape))
+
+            if snapshot is None:
+                snapshot = files.enter_context(h5py.File(path, "r"))
+            data = _read_h5_subcube(
+                snapshot[density_dataset], prev_refpoint, prev_shape, axes, original_shape
+            )
+            extra_data = {}
+            if current_velocity or extra_datasets is not None:
+                fields = dict(zip(velocity_fields, velocity_datasets))
+                if extra_datasets is not None:
+                    fields.update(extra_datasets)
+                extra_data = {
+                    key: _read_h5_subcube(snapshot[name], prev_refpoint, prev_shape, axes, original_shape)
+                    for key, name in fields.items()
+                }
+            time = None
+            if time_dataset is not None and time_dataset in snapshot:
+                stored_time = np.asarray(snapshot[time_dataset][()])
+                if stored_time.size != 1 or stored_time.dtype.kind not in "fiu":
+                    raise ValueError("The time dataset must contain a single real number.")
+                time = stored_time.reshape(())[()]
+
+        mask = np.zeros(prev_shape, dtype=np.float32)
+        occupied = tuple((previous - lower).T)
+        mask[occupied] = 1.0
+        mask = gaussian_filter(mask, sigma=sigma) > 0.1
+        if previous_positions is not None:
+            # Retain cells reached by a particle even for very sparse clouds.
+            mask[occupied] = True
+        phyinfo = self.phyinfo.copy()
+        phyinfo["time"] = time
+        phyinfo["axis_order"] = axis_order
+        return data, extra_data, mask, prev_refpoint, phyinfo, path, previous_positions
 
     def find_clump(self, threshold, density_cube: np.ndarray, **kargs):
         """
@@ -807,6 +1368,98 @@ class MaskCube(DataCube):
         )
         new_ROI = np.ones_like(new_data, dtype=bool)  # ! Future work: add ROI
         self.update_data_mask(new_data, new_ROI, threshold, new_mask, new_refpoint)
+
+    def find_contour(
+        self,
+        threshold: float,
+        parental_threshold: float,
+        *,
+        source: str,
+        density_cube: np.ndarray = None,
+        file_load_path=None,
+        density_dataset: str = "gas_density",
+        axis_order: str | None = None,
+    ) -> tuple[np.ndarray, tuple]:
+        """Find the density contour containing the peak of a stored structure.
+
+        Parameters
+        ----------
+        threshold : float
+            Positive density cutoff, including voxels at that density.
+        parental_threshold : float
+            Key of the stored parent mask used to choose the peak.
+        source : {'stored', 'snapshot'}
+            Use the stored parent density, ROI and membership, or search the
+            full periodic snapshot starting at the same peak coordinate.
+        density_cube : numpy.ndarray, optional
+            Full snapshot density in XYZ order, for `source='snapshot'`.
+        file_load_path : str or path-like, optional
+            Full snapshot HDF5 path, for `source='snapshot'`. Supply either
+            this or `density_cube` when using the snapshot.
+        density_dataset : str, optional
+            HDF5 density field. Defaults to the ZEUS dataset.
+        axis_order : str, optional
+            HDF5 storage order. Defaults to the order in ``phyinfo`` or
+            historical ZEUS ZYX.
+
+        Returns
+        -------
+        mask : numpy.ndarray of bool
+            The connected contour on the stored parent's box or on the
+            bounding box of the snapshot contour.
+        refpoint : tuple of int
+            Reference point of the returned mask in original XYZ pixels.
+
+        Notes
+        -----
+        The source cube is unchanged. Contours use face connectivity. In a
+        stored box, a candidate voxel must be inside both the ROI and the
+        parent membership mask.
+        """
+        if not isinstance(threshold, Real) or not np.isfinite(threshold) or threshold <= 0:
+            raise ValueError("The contour threshold must be a positive finite number.")
+        if parental_threshold not in self.masks:
+            raise ValueError("The parental threshold is not in the thresholds.")
+        if source == "stored" and (density_cube is not None or file_load_path is not None):
+            raise ValueError("Snapshot inputs require source='snapshot'.")
+        if source == "snapshot" and (density_cube is None) == (file_load_path is None):
+            raise ValueError("Provide one of density_cube and file_load_path for the snapshot.")
+        if source not in ("stored", "snapshot"):
+            raise ValueError("source must be 'stored' or 'snapshot'.")
+
+        density, roi, parent_mask = MaskCube.data(self, parental_threshold, return_data_type="subcube_roi_mask")
+        inside = roi & parent_mask & np.isfinite(density)
+        if not inside.any():
+            raise ValueError("The parent must contain at least one voxel with finite density.")
+        peak = np.unravel_index(np.argmax(np.where(inside, density, -np.inf)), density.shape)
+        refpoint = self.refpoints[parental_threshold]
+        original_shape = tuple(self.original_shape)
+        if source == "stored":
+            foreground = inside & (density >= threshold)
+            # Raw seams inside the crop are already adjacent locally. Only
+            # endpoints of boxes spanning a full period can also be adjacent.
+            periodic = tuple(length == period for length, period in zip(density.shape, original_shape))
+            return self._contour_mask(foreground, peak, periodic), refpoint
+
+        if density_cube is None:
+            if axis_order is None:
+                axis_order = self.phyinfo.get("axis_order", "zyx")
+            axes = h5_axis_permutation(axis_order)
+            with h5py.File(file_load_path, "r") as snapshot:
+                density_cube = snapshot[density_dataset][...].transpose(axes)
+        if density_cube.shape != original_shape:
+            raise ValueError("The density cube must have the original shape in XYZ order.")
+        seed = tuple((np.asarray(peak) + refpoint) % original_shape)
+        mask = self._contour_mask(density_cube >= threshold, seed, True)
+        refpoint, shape = SimCube.get_box_of_tags(mask)[True]
+        return self.get_subcube_from_rawcube(refpoint, shape, mask), refpoint
+
+    @staticmethod
+    def _contour_mask(foreground, seed, periodic):
+        if not foreground[seed]:
+            raise ValueError("The seed is below the contour threshold.")
+        labels, _ = _tag_binary_cube(foreground, periodic)
+        return labels == labels[seed]
 
     def find_core(
         self,
@@ -900,87 +1553,72 @@ class MaskCube(DataCube):
         else:
             raise ValueError("How is it possible?")
 
-    def data(self, threshold: float = None, **kwargs) -> np.ndarray:
-        """
-        Get the data (density) of the mask cube by the threshold. For other datasets,
-        use get_specific_subcube() method.
+    def data(self, threshold: float = None, **kwargs) -> np.ndarray | tuple:
+        """Return a stored density or auxiliary field for the selected mask.
 
         Parameters
         ----------
-        threshold: float, optional
-            The threshold of the mask cube. Default is None.
-        kwargs: dict
-            The keyword arguments for the function, including:
-            return_data_type: str, optional
-                The type of the data to return. Default is "masked".
-                - "subcube": the density data of the subcube.
-                - "masked": the density data masked by the ROI and the
-                  mask.
-                - "subcube_roi_mask": the density data, the ROI, and the mask.
+        threshold : float, optional
+            Mask key. The default of None selects the largest stored box.
+        **kwargs : dict
+            ``dataset_name`` selects ``"density"`` by default or an auxiliary
+            field stored in the pickle. Use `get_specific_subcube` to read a
+            field from the source HDF5. ``return_data_type`` selects the raw
+            box (``"subcube"``), the box with the ROI and mask applied
+            (``"masked"``, the default), or the box, ROI and mask as a tuple
+            (``"subcube_roi_mask"``).
 
         Returns
         -------
-        data: numpy.ndarray or tuple
-            The data of the mask cube by the threshold.
-            Or the tuple of the data, the ROI, and the mask.
-
+        numpy.ndarray or tuple
+            Selected field or the tuple of the field, ROI, and mask.
         """
-
-        valid_args = ["return_data_type"]
+        valid_args = {"dataset_name", "return_data_type"}
         for arg in kwargs:
             if arg not in valid_args:
                 print("Warning:")
                 print(f"{arg} is not a valid keyword in MaskCube")
                 print("Be careful, it may be ignored.")
-                # kwargs.pop(arg)
 
+        dataset_name = kwargs.get("dataset_name", "density")
+        if dataset_name == "density":
+            data = self._data
+        else:
+            stored = getattr(self, "_extra_data", {})
+            if dataset_name not in stored:
+                raise ValueError(f"The dataset name {dataset_name} is not in the extra data.")
+            data = stored[dataset_name]
         return_data_type = kwargs.get("return_data_type", "masked")
         if (threshold is not None) and (threshold not in self.thresholds):
             raise ValueError("The threshold is not in the thresholds.")
         if threshold is None:
             if return_data_type == "subcube":
-                return self._data
+                return data
             elif return_data_type == "masked":
-                return (
-                    self._data
-                    * self._mask
-                    * self.masks[self._get_threshold_of_largest_subcube()]
-                )
+                return data * self._mask * self.masks[self._get_threshold_of_largest_subcube()]
             elif return_data_type == "subcube_roi_mask":
-                return (
-                    self._data,
-                    self._mask,
-                    self.masks[self._get_threshold_of_largest_subcube()],
-                )
+                return data, self._mask, self.masks[self._get_threshold_of_largest_subcube()]
         else:
             refpoint = self._pixel_coordinate_in_subcube(self.refpoints[threshold])
             shape = self.masks[threshold].shape
-            density = self._data[
-                refpoint[0] : refpoint[0] + shape[0],
-                refpoint[1] : refpoint[1] + shape[1],
-                refpoint[2] : refpoint[2] + shape[2],
-            ]
-            roi = self._mask[
-                refpoint[0] : refpoint[0] + shape[0],
-                refpoint[1] : refpoint[1] + shape[1],
-                refpoint[2] : refpoint[2] + shape[2],
-            ]
+            box = tuple(slice(start, start + length) for start, length in zip(refpoint, shape))
+            data, roi = data[box], self._mask[box]
             if return_data_type == "subcube":
-                return density
+                return data
             elif return_data_type == "masked":
-                return density * roi * self.masks[threshold]
+                return data * roi * self.masks[threshold]
             elif return_data_type == "subcube_roi_mask":
-                return density, roi, self.masks[threshold]
+                return data, roi, self.masks[threshold]
             else:
                 raise ValueError("The return_data_type is not valid.")
 
     def geometry_info(self, threshold: float = None) -> tuple:
-        density = self.data(threshold=threshold, return_data_type="masked_density")
+        density = self.data(threshold=threshold, return_data_type="masked")
         return core_stats.geometry_info(density)
 
     @staticmethod
     def get_fixed_mass_core(
-        masked_data: np.ndarray, target_mass: float, **kwargs
+        masked_data: np.ndarray, target_mass: float, *, periodic_boundary=False, **kwargs
     ) -> np.ndarray | str:
         """
         Get the fixed mass core from the masked data.
@@ -991,6 +1629,10 @@ class MaskCube(DataCube):
             The masked data. Note it also can be unmasked data.
         target_mass: float
             The target mass of the core.
+        periodic_boundary : bool or sequence of bool, optional
+            Periodic axes for isolated 26-neighbor contours, in XYZ order.
+            Enable an axis when the supplied box spans its entire period.
+            Defaults to open boundaries.
         kwargs: dict
             The keyword arguments for the function, including:
             tolerance: float, optional
@@ -1013,6 +1655,10 @@ class MaskCube(DataCube):
             message will be returned.
 
         """
+        from .components import _periodic_axes
+
+        periodic = _periodic_axes(periodic_boundary)
+        wrap_contours = any(periodic)
         tolerance = kwargs.get("tolerance", 0.05)
         max_iteration = kwargs.get("max_iteration", 20)
         num_sequence = kwargs.get("num_sequence", 50)
@@ -1025,15 +1671,23 @@ class MaskCube(DataCube):
         if total_mass < target_mass * (1 - tolerance):
             return "The target mass should be less than the parental mass."
 
-        if target_mass * (1 - tolerance) < total_mass < target_mass * (1 + tolerance):
+        if total_mass == target_mass or target_mass * (1 - tolerance) < total_mass < target_mass * (1 + tolerance):
             return masked_data > 0  # no negative density
+
+        def _label_contour(masked_data, contour):
+            foreground = masked_data >= contour
+            if wrap_contours:
+                labels, _ = _tag_binary_cube(
+                    foreground, periodic, out_dtype=np.uint64, connectivity=26
+                )
+                return labels
+            return cc3d.connected_components(
+                foreground, out_dtype=np.uint64, connectivity=26
+            )
 
         def _single_mask(masked_data, contour, seed_point):
             """based on the peak density, find the core."""
-            temp_mask1 = masked_data >= contour
-            temp_mask2 = cc3d.connected_components(
-                temp_mask1, out_dtype=np.uint64, connectivity=26
-            )  # disable the periodic boundary
+            temp_mask2 = _label_contour(masked_data, contour)
             # select the highest density point as the seed point
             # ! Future work: add the option to select the seed point
             seed_label = temp_mask2[seed_point]
@@ -1048,10 +1702,7 @@ class MaskCube(DataCube):
                 )
             # choose the most dense isolated structure
             # as the core, which is not necessarily the highest density point
-            temp_mask1 = masked_data >= contour
-            temp_mask2 = cc3d.connected_components(
-                temp_mask1, out_dtype=np.uint64, connectivity=26
-            )
+            temp_mask2 = _label_contour(masked_data, contour)
             # select the most dense isolated structure
             densitys = {}
             for label in np.unique(temp_mask2):
@@ -1107,14 +1758,14 @@ class MaskCube(DataCube):
                 break
         else:
             return "The target mass is not reached."
-        if abs(mass_in_contour - target_mass) < target_mass * tolerance:
+        if mass_in_contour == target_mass or abs(mass_in_contour - target_mass) < target_mass * tolerance:
             return core_mask
         elif refine:
             for _ in range(max_iteration):
                 contour = np.mean(rough_contour)
                 core_mask = mask_method(masked_data, contour, seed_point)
                 mass_in_contour = np.sum(masked_data[core_mask] * pixel_length**3)
-                if abs(mass_in_contour - target_mass) < target_mass * tolerance:
+                if mass_in_contour == target_mass or abs(mass_in_contour - target_mass) < target_mass * tolerance:
                     break
                 elif mass_in_contour > target_mass:
                     rough_contour[1] = contour
@@ -1131,18 +1782,42 @@ class MaskCube(DataCube):
         maskcubes: dict[int, "MaskCube"],
         dataset_name: str,
         file_load_paths: dict[int, str] = None,
+        *,
+        axis_order: str | None = None,
     ):
-        # aviod loading the same snapshot file multiple times
+        """Load one dataset per snapshot for a group of structures.
+
+        Parameters
+        ----------
+        maskcubes : dict of MaskCube
+            Structures carrying snapshot numbers, paths, and optional stored
+            axis orders. Multiple structures in a snapshot share a read.
+        dataset_name : str
+            Dataset path within each HDF5 snapshot.
+        file_load_paths : dict of int to path-like, optional
+            Snapshot numbers mapped to input paths. Defaults to the paths
+            associated with `maskcubes`.
+        axis_order : str, optional
+            Override the stored spatial order of all snapshot fields. By
+            default each snapshot uses its recorded order when available,
+            otherwise historical axis reversal (ZYX for 3D fields).
+
+        Returns
+        -------
+        dict of int to numpy.ndarray
+            Dataset by snapshot number, with spatial fields in XYZ order.
+        """
+        by_snapshot = {cube.snapshot: cube for cube in (maskcubes or {}).values()}
         if file_load_paths is None:
             file_load_paths = {
-                maskcube.snapshot: maskcube.file_load_path
-                for maskcube in maskcubes.values()
+                number: cube.file_load_path for number, cube in by_snapshot.items()
             }
         datasets = {}
         for snapshot, file_load_path in file_load_paths.items():
-            with h5py.File(file_load_path, "r") as f:
-                dataset = f[dataset_name][...].T
-            datasets[snapshot] = dataset
+            order = axis_order
+            if order is None and snapshot in by_snapshot:
+                order = by_snapshot[snapshot].phyinfo.get("axis_order")
+            datasets[snapshot] = _read_snapshot_field(file_load_path, dataset_name, order)
         return datasets
 
 
@@ -1163,6 +1838,8 @@ class SimCube(DataCube):
         self.vz = velocity_tuple[2]
         self.compute_speedup = kwargs.get("compute_speedup", True)
         self.file_load_path = kwargs.get("file_load_path", None)
+        self.original_shape = kwargs.get("original_shape", self.shape)
+        self.block_size = kwargs.get("block_size", (1, 1, 1))
 
     def info(self, *args):
         super().info(*args)
@@ -1195,6 +1872,8 @@ class SimCube(DataCube):
         periodic: bool = True,
         sort_volume: bool = True,
         count_pixel_no_less_than: int = 37,
+        *,
+        out_dtype=np.uint64,
     ) -> np.ndarray:
         """
         Tags connected volume in a binary cube.
@@ -1210,58 +1889,56 @@ class SimCube(DataCube):
         count_pixel_no_less_than: int, optional
             The count of pixels no less than this value will be tagged.
             Default is 37.
+        out_dtype: numpy.dtype or None, optional
+            Label dtype. Default is np.uint64. Pass None to let cc3d select
+            a suitable unsigned integer dtype.
 
         Returns
         -------
         tagged_volume: numpy.ndarray
-            The tagged volume. The data type is np.uint64.
+            The labeled volume, using face (6-neighbor) connectivity.
 
         Notes
         -----
-        - The first tag usually is the background of the data cube, and it is
-        tagged as 0. The other tags are sorted by their volumes in descending
-        if `sort_volume` is True.
+        - Tag 0 is reserved for background and discarded components. The
+        remaining tags are sorted by descending volume if `sort_volume` is True.
         - The `count_pixel_no_less_than` is only used when `sort_volume` is
         True.
 
         """
+        if self._data.ndim != 3:
+            raise ValueError("Only 3D data cubes are supported.")
         binary_cube = self._data > threshold
-        dimensions = len(binary_cube.shape)
-        assert dimensions == 3, "Only 3D data cube is supported."
-        connectivity = 6
-        labels_out = cc3d.connected_components(
-            binary_cube,
-            out_dtype=np.uint64,
-            connectivity=connectivity,
-            periodic_boundary=periodic,
-        )
+        if not (binary_cube.flags.c_contiguous or binary_cube.flags.f_contiguous):
+            binary_cube = np.ascontiguousarray(binary_cube)
+        labels, num_labels = _tag_binary_cube(binary_cube, periodic, out_dtype)
+        if not sort_volume or num_labels == 0:
+            return labels
 
-        if sort_volume:
-            unique_labels, counts = np.unique(labels_out, return_counts=True)
-            sorted_indices = np.argsort(counts)[::-1]
-            sorted_labels = unique_labels[sorted_indices]
-            sorted_counts = counts[sorted_indices]
-            # Create a mapping from old labels to new labels
-            # New labels are the indices in the sorted_labels array,
-            # except those with counts < `count_pixel_no_less_than` being 0
-            label_mapping = {}
-            new_label = 0  # Start new labels from 0
-            for old_label, count in zip(sorted_labels, sorted_counts):
-                if count < count_pixel_no_less_than:
-                    label_mapping[old_label] = 0  # Neglect small volumes
-                else:
-                    label_mapping[old_label] = new_label
-                    new_label += 1
-            # Apply the mapping to the original array, np.uint64
-            sorted_array = np.vectorize(label_mapping.get)(labels_out)
-            return sorted_array.astype(np.uint64)
-        else:
-            return labels_out
+        flat = labels.ravel(order="K")
+        foreground = binary_cube.ravel(order="K")
+        counts = np.zeros(num_labels + 1, dtype=np.intp)
+        for start in range(0, flat.size, _LABEL_CHUNK_SIZE):
+            chunk = slice(start, start + _LABEL_CHUNK_SIZE)
+            foreground_labels = flat[chunk][foreground[chunk]].astype(np.intp, copy=False)
+            chunk_counts = np.bincount(foreground_labels)
+            counts[:chunk_counts.size] += chunk_counts
+        counts[0] = flat.size - counts.sum()
+
+        sorted_indices = np.argsort(counts)[::-1]
+        kept = sorted_indices[
+            (sorted_indices != 0) & (counts[sorted_indices] >= count_pixel_no_less_than)
+        ]
+        label_mapping = np.zeros(num_labels + 1, dtype=labels.dtype)
+        label_mapping[kept] = np.arange(1, kept.size + 1, dtype=labels.dtype)
+
+        _remap_labels(labels, binary_cube, label_mapping)
+        return labels
 
     def predict_next_position(
         self,
         tagged_volume: np.ndarray,
-        time_step: float,
+        time_step: float | tuple[float, float, float],
         periodic_boundary: bool = True,
         **kwargs,
     ):
@@ -1273,8 +1950,10 @@ class SimCube(DataCube):
         ----------
         tagged_volume: numpy.ndarray
             The tagged volume to be predicted.
-        time_step: float
-            The time step.
+        time_step: float or tuple of float
+            Multiplier converting velocities to displacements in working-grid
+            pixels. Use a tuple in XYZ order when the axes have different
+            block sizes or pixel lengths.
         periodic_boundary: bool, optional
             Whether to consider the periodic boundary. Default is True.
         method: str, optional
@@ -1310,49 +1989,36 @@ class SimCube(DataCube):
         ), "The shapes of the input data should be the same."
         assert periodic_boundary, "The periodic boundary is forced to be True."
         method = kwargs.get("method", "center of mass")
-        preidcted_volume = np.zeros_like(tagged_volume)
-        for tag in np.unique(tagged_volume):
-            if tag == 0:
-                continue
-            indices = np.where(tagged_volume == tag)
-            indices_ = [0, 0, 0]
+        if isinstance(time_step, tuple):
+            if len(time_step) != 3 or not all(isinstance(step, Real) for step in time_step):
+                raise ValueError("time_step must contain three real numbers in XYZ order.")
+        else:
+            time_step = (time_step,) * 3
+        predicted_volume = np.zeros_like(tagged_volume)
+        velocities = (self.vx, self.vy, self.vz)
+        for tag, box in _iter_tag_boxes(tagged_volume):
+            selected = tagged_volume[box] == tag
+            # Boolean indexing visits selected cells in the same C order as np.where.
+            density = self._data[box][selected]
             if method == "center of mass":
-                indices_[0] = (
-                    indices[0]
-                    + round(
-                        np.average(self.vx[indices], weights=self._data[indices])
-                        * time_step
-                    )
-                ) % tagged_volume.shape[0]
-                indices_[1] = (
-                    indices[1]
-                    + round(
-                        np.average(self.vy[indices], weights=self._data[indices])
-                        * time_step
-                    )
-                ) % tagged_volume.shape[1]
-                indices_[2] = (
-                    indices[2]
-                    + round(
-                        np.average(self.vz[indices], weights=self._data[indices])
-                        * time_step
-                    )
-                ) % tagged_volume.shape[2]
-            elif method == "peak density":
-                peak_density_velocity = (
-                    self.vx[indices][np.argmax(self._data[indices])],
-                    self.vy[indices][np.argmax(self._data[indices])],
-                    self.vz[indices][np.argmax(self._data[indices])],
+                displacement = tuple(
+                    round(np.average(velocity[box][selected], weights=density) * step)
+                    for velocity, step in zip(velocities, time_step)
                 )
-                for i in range(3):
-                    indices_[i] = (
-                        indices[i] + round(peak_density_velocity[i] * time_step)
-                    ) % tagged_volume.shape[i]
+            elif method == "peak density":
+                peak = np.argmax(density)
+                displacement = tuple(
+                    round(velocity[box][selected][peak] * step)
+                    for velocity, step in zip(velocities, time_step)
+                )
             else:
                 raise ValueError("The method is not supported yet.")
-            indices_ = tuple(indices_)
-            preidcted_volume[indices_] = tag
-        return preidcted_volume
+
+            refpoint = tuple(interval.start + shift for interval, shift in zip(box, displacement))
+            for slab in product(*_periodic_slices(refpoint, selected.shape, tagged_volume.shape)):
+                source, target = zip(*slab)
+                predicted_volume[target][selected[source]] = tag
+        return predicted_volume
 
     @staticmethod
     def get_box_of_tags(
@@ -1382,7 +2048,8 @@ class SimCube(DataCube):
 
         The lower indices represent the starting indices of the bounding box in
         the original data cube. The size represents the size of the bounding
-        box in each dimension.
+        box in each dimension. For an axis where a tag occupies both boundary
+        planes, the box wraps around the largest gap in its occupied indices.
 
         Example
         -------
@@ -1402,33 +2069,91 @@ class SimCube(DataCube):
         2: ([0, 1, 3], [2, 2, 3]), 3: ([3, 2, 2], [1, 1, 1])}
 
         """
-        tags = np.unique(tagged_volume)
+        if tagged_volume.ndim != 3:
+            raise ValueError("The tagged volume must be a 3D array.")
+        if not tagged_volume.size:
+            return {}
+
+        statistics = None
+        if tagged_volume.dtype.kind in "bui" and tagged_volume.dtype.isnative:
+            labels = tagged_volume
+            if labels.dtype.kind == "i":
+                labels = labels.view(np.dtype(f"u{labels.dtype.itemsize}"))
+            # Statistics allocate by the largest label, so use the direct
+            # calculation for negative and widely spaced integer labels.
+            max_label = int(labels.max())
+            has_negative_labels = (
+                tagged_volume.dtype.kind == "i"
+                and max_label > np.iinfo(tagged_volume.dtype).max
+            )
+            if not has_negative_labels and max_label <= max(1024, labels.size // 32):
+                statistics = cc3d.statistics(labels, no_slice_conversion=True)
+
+        if statistics is None:
+            tags = np.unique(tagged_volume)
+        else:
+            counts = statistics["voxel_counts"]
+            tags = np.flatnonzero(counts).astype(tagged_volume.dtype, copy=False)
+
+        projection_axes = ((1, 2), (0, 2), (0, 1))
         bounding_boxes = {}
         for tag in tags:
-            indices = np.where(tagged_volume == tag)
-            lower_indices = [np.min(indices[i]) for i in range(3)]
-            upper_indices = [np.max(indices[i]) for i in range(3)]
+            if statistics is None:
+                matches = tagged_volume == tag
+                occupied = {
+                    axis: np.flatnonzero(matches.any(axis=axes))
+                    for axis, axes in enumerate(projection_axes)
+                }
+                lower_indices = [int(indices.min()) for indices in occupied.values()]
+                upper_indices = [int(indices.max()) for indices in occupied.values()]
+            else:
+                tag_index = int(tag)
+                bounds = statistics["bounding_boxes"][tag_index]
+                lower_indices = bounds[::2].tolist()
+                upper_indices = bounds[1::2].tolist()
+                occupied = {}
+
             if periodic_boundary:
-                for axis, indices_ in enumerate(zip(lower_indices, upper_indices)):
-                    # this if statement is redundant, keep it for clarity
-                    if indices_[0] == 0 and (
-                        indices_[1] == tagged_volume.shape[axis] - 1
-                    ):
-                        lost_index = np.setdiff1d(
-                            np.arange(tagged_volume.shape[axis]), indices[axis]
+                axes_to_wrap = [
+                    axis
+                    for axis, length in enumerate(tagged_volume.shape)
+                    if length > 2
+                    and lower_indices[axis] == 0
+                    and upper_indices[axis] == length - 1
+                ]
+                if axes_to_wrap and statistics is not None:
+                    box = tuple(
+                        slice(lower, upper + 1)
+                        for lower, upper in zip(lower_indices, upper_indices)
+                    )
+                    subvolume = tagged_volume[box]
+                    # If the whole box has fewer other voxels than a plane,
+                    # this tag necessarily occupies every plane on that axis.
+                    other_voxels = subvolume.size - int(counts[tag_index])
+                    axes_to_wrap = [
+                        axis
+                        for axis in axes_to_wrap
+                        if other_voxels >= subvolume.size // subvolume.shape[axis]
+                    ]
+                    if axes_to_wrap:
+                        matches = subvolume == tag
+                        occupied = {
+                            axis: np.flatnonzero(matches.any(axis=projection_axes[axis]))
+                            for axis in axes_to_wrap
+                        }
+
+                for axis in axes_to_wrap:
+                    indices = occupied[axis]
+                    gaps = np.diff(indices)
+                    largest_gap = int(np.argmax(gaps))
+                    if gaps[largest_gap] > 1:
+                        lower_indices[axis] = int(indices[largest_gap + 1])
+                        upper_indices[axis] = tagged_volume.shape[axis] + int(
+                            indices[largest_gap]
                         )
-                        if len(lost_index) == 0:
-                            continue
-                        else:
-                            lower_indices[axis] = np.max(lost_index) + 1
-                            upper_indices[axis] = (
-                                tagged_volume.shape[axis] + np.min(lost_index) - 1
-                            )
             size = [upper_indices[i] - lower_indices[i] + 1 for i in range(3)]
             bounding_boxes[tag] = (tuple(lower_indices), tuple(size))
-            
-        # ! consider improve the function here by combining `convert_box_from_downpixel_to_real`
-        # function in the `core_stats` module
+
         return bounding_boxes
 
     @staticmethod
@@ -1448,7 +2173,9 @@ class SimCube(DataCube):
         Returns
         -------
         spatial_overlap: dict
-            The spatial overlap between the two volumes.
+            Each nonzero label in the first volume maps to the sorted labels it
+            overlaps in the second volume (including background, if present),
+            followed by fractions of the first and second label volumes.
 
         Notes
         -----
@@ -1460,100 +2187,315 @@ class SimCube(DataCube):
         assert (
             tagged_volume1.shape == tagged_volume2.shape
         ), "The two volumes should have the same shape."
+
+        def equal_neighbors(labels):
+            equal = labels[1:] == labels[:-1]
+            if labels.dtype.kind == "f":
+                missing = np.isnan(labels)
+                equal |= missing[1:] & missing[:-1]
+            return equal
+
+        # Count the full volume of each destination label. Only voxels that
+        # have a source label contribute to the joint counts.
+        destination_sizes = {0: 0, np.nan: np.nan}
+        joint_sizes = {}
+        has_nan_source = False
+        with np.nditer(
+            (tagged_volume1, tagged_volume2),
+            flags=["external_loop", "buffered", "zerosize_ok"],
+            buffersize=_LABEL_CHUNK_SIZE,
+        ) as chunks:
+            for source, destination in chunks:
+                nonzero = destination[destination != 0]
+                destination_sizes[0] += destination.size - nonzero.size
+                labels, counts = np.unique(nonzero, return_counts=True)
+                for label, count in zip(labels.tolist(), counts.tolist()):
+                    if label == label:
+                        destination_sizes[label] = destination_sizes.get(label, 0) + count
+
+                occupied = source != 0
+                source = source[occupied]
+                if source.size == 0:
+                    continue
+                destination = destination[occupied]
+                # Sort pairs without converting the labels to a common dtype.
+                order = np.lexsort((destination, source))
+                source = source[order]
+                destination = destination[order]
+                same_pair = equal_neighbors(source) & equal_neighbors(destination)
+                starts = np.r_[0, np.flatnonzero(~same_pair) + 1]
+                counts = np.diff(starts, append=source.size)
+                for source_label, destination_label, count in zip(
+                    source[starts].tolist(), destination[starts].tolist(), counts.tolist()
+                ):
+                    if source_label != source_label:
+                        has_nan_source = True
+                        continue
+                    if destination_label != destination_label:
+                        destination_label = np.nan
+                    row = joint_sizes.setdefault(source_label, {})
+                    row[destination_label] = row.get(destination_label, 0) + count
+
         result = {}
-        for tag in np.unique(tagged_volume1):
-            if tag == 0:
-                continue
-            volume1_in_volume2 = tagged_volume2[tagged_volume1 == tag]
-            overlap_components_in_v2 = np.unique(volume1_in_volume2)
-            overlap_ratio_over_v1 = np.zeros_like(
-                overlap_components_in_v2, dtype=np.float64
+        for source_label, row in sorted(joint_sizes.items()):
+            labels = sorted(row, key=lambda label: (label is np.nan, label))
+            counts = np.array([row[label] for label in labels], dtype=np.float64)
+            destination_totals = np.array([destination_sizes[label] for label in labels])
+            ratio_over_source = counts / counts.sum()
+            # A NaN is returned by np.unique but never matches in an equality
+            # comparison, which is what defined the original overlap fractions.
+            if labels[-1] is np.nan:
+                ratio_over_source[-1] = 0
+            result[tagged_volume1.dtype.type(source_label)] = (
+                np.array(labels, dtype=tagged_volume2.dtype),
+                ratio_over_source,
+                counts / destination_totals,
             )
-            overlap_ratio_over_v2 = np.zeros_like(
-                overlap_components_in_v2, dtype=np.float64
-            )
-            for i, component in enumerate(overlap_components_in_v2):
-                overlap_ratio_over_v1[i] = np.sum(
-                    volume1_in_volume2 == component, dtype=np.float64
-                ) / np.sum(tagged_volume1 == tag, dtype=np.float64)
-                overlap_ratio_over_v2[i] = np.sum(
-                    volume1_in_volume2 == component, dtype=np.float64
-                ) / np.sum(tagged_volume2 == component, dtype=np.float64)
-            result[tag] = (
-                overlap_components_in_v2,
-                overlap_ratio_over_v1,
-                overlap_ratio_over_v2,
+        if has_nan_source:
+            result[tagged_volume1.dtype.type(np.nan)] = (
+                np.empty(0, dtype=tagged_volume2.dtype),
+                np.empty(0, dtype=np.float64),
+                np.empty(0, dtype=np.float64),
             )
         return result
 
-    # this static method is used to load the snapshot from the zeus snapshot
-    # return a SimCube object
     @staticmethod
-    def load_zeus_snapshot(file_load_path=None, **kwargs) -> "SimCube":
-        """
-        Load a snapshot from the zeus snapshot.
+    def load_h5_snapshot(
+        file_load_path,
+        *,
+        density_dataset="density",
+        velocity_datasets=("vx", "vy", "vz"),
+        time_dataset="time",
+        axis_order="xyz",
+        block_size=(1, 1, 1),
+        mask=None,
+        phyinfo=None,
+        snapshot=None,
+        time=None,
+    ) -> "SimCube":
+        """Load a simulation snapshot from HDF5.
 
         Parameters
         ----------
-        **kwargs:
-            compute_speedup: bool, optional
-                Whether to compute the speedup. Default is True.
-            snapshot: int, optional
-                The snapshot number. Default is 0.
-            time: float, optional
-                The time of the snapshot. Default is accessed from the file.
+        file_load_path : str or path-like
+            Path to the snapshot file.
+        density_dataset : str, optional
+            HDF5 dataset for a real, nonempty 3D density field.
+        velocity_datasets : sequence of str, optional
+            HDF5 datasets for the X, Y and Z velocity components, in that
+            order. Each must match the density dataset's shape and axis order.
+        time_dataset : str or None, optional
+            HDF5 dataset containing a scalar time, if present. The time can
+            also be supplied explicitly or through `phyinfo`.
+        axis_order : str, optional
+            Storage order of every spatial dataset. Defaults to ``"xyz"``,
+            which keeps the axis order unchanged. Specify ``"zyx"`` for a
+            ZEUS-MP file exposed by HDF5 in ZYX order, or another permutation
+            for other layouts. The loaded arrays always use XYZ order.
+        block_size : tuple of int, optional
+            Block lengths in XYZ order. Each must divide its original axis
+            length. By default, the full-resolution grid is loaded.
+        mask : numpy.ndarray of bool, optional
+            Mask on the original grid in XYZ order. A reduced cell is masked
+            in if any original cell in its block is masked in.
+        phyinfo : dict, optional
+            Physical information. The pixel size, if supplied, refers to the
+            original grid. The loader records the source layout in
+            ``phyinfo['axis_order']``.
+        snapshot : int, optional
+            Snapshot number.
+        time : float, optional
+            Snapshot time, overriding the time from `phyinfo` or the dataset.
 
         Returns
         -------
-        simcube: SimCube
+        simcube : SimCube
+            Simulation cube with `original_shape` and `block_size` in XYZ order.
+
+        Notes
+        -----
+        Reduction averages density and computes density-weighted velocity in
+        each block. Velocity is set to zero in blocks with zero total density.
+        """
+        return SimCube._load_h5_snapshot(
+            file_load_path,
+            density_dataset,
+            velocity_datasets,
+            time_dataset,
+            axis_order,
+            block_size,
+            mask,
+            phyinfo,
+            snapshot,
+            time,
+        )
+
+    @staticmethod
+    def load_zeus_snapshot(file_load_path=None, **kwargs) -> "SimCube":
+        """Load a ZEUS snapshot from HDF5.
+
+        Parameters
+        ----------
+        file_load_path : str or path-like
+            Path to the snapshot file.
+        **kwargs : dict
+            Optional `compute_speedup` (default True) selects 3-by-3-by-3
+            blocks. `snapshot`, `time`, `mask` and `phyinfo` are accepted as
+            in `load_h5_snapshot`. `phyinfo` can override the ZEUS defaults.
+
+        Returns
+        -------
+        simcube : SimCube
             The simulation cube object.
 
+        Notes
+        -----
+        This loader reads the historical ZEUS field names in ZYX storage
+        order, and preserves zero padding of incomplete blocks. Use
+        `load_h5_snapshot` to declare a different layout or field mapping.
         """
-
-        if file_load_path is None:
-            raise ValueError("The file path must be provided.")
-        with h5py.File(file_load_path, "r") as f:
-            density = f["gas_density"][...].T
-            vx = f["i_velocity"][...].T
-            vy = f["j_velocity"][...].T
-            vz = f["k_velocity"][...].T
-            time = f["time"][()][0]
-        snapshot = kwargs.get("snapshot", None)
-        if not isinstance(time, float | np.float32 | np.float64):
-            # zeus uses float32
-            time = None
-        mask = kwargs.get("mask", None)
         phyinfo = {
             "pixel_size": 0.005,
             "boundary": "perodic",
-            "time": time,
             "length_unit": "pc",
             "time_unit": "Myr",
             "value_unit": "Msun/pc^3",
         }
-        phyinfo_ = kwargs.get("phyinfo", {})
-        # use phyinfo from kwargs if provided to update phyinfo_
-        phyinfo.update(phyinfo_)
-        speedup = kwargs.get("compute_speedup", True)
+        overrides = kwargs.get("phyinfo")
+        if overrides is not None:
+            phyinfo.update(overrides)
+        snapshot = kwargs.get("snapshot")
+        block_size = (3, 3, 3) if kwargs.get("compute_speedup", True) else (1, 1, 1)
+        simcube = SimCube._load_h5_snapshot(
+            file_load_path,
+            "gas_density",
+            ("i_velocity", "j_velocity", "k_velocity"),
+            "time",
+            "zyx",
+            block_size,
+            kwargs.get("mask"),
+            phyinfo,
+            snapshot,
+            kwargs.get("time"),
+            allow_partial_blocks=True,
+        )
         print(f"Snapshot {snapshot} loaded from {file_load_path}")
-        if speedup:
-            # velocity average weighted by density
-            vx = block_reduce(vx * density, (3, 3, 3), np.sum) / block_reduce(
-                density, (3, 3, 3), np.sum
+        return simcube
+
+    @staticmethod
+    def _load_h5_snapshot(
+        file_load_path,
+        density_dataset,
+        velocity_datasets,
+        time_dataset,
+        axis_order,
+        block_size,
+        mask,
+        phyinfo,
+        snapshot,
+        time,
+        *,
+        allow_partial_blocks=False,
+    ) -> "SimCube":
+        if file_load_path is None:
+            raise ValueError("The file path must be provided.")
+        axes = h5_axis_permutation(axis_order)
+        if (
+            not isinstance(velocity_datasets, (tuple, list))
+            or len(velocity_datasets) != 3
+            or not all(isinstance(name, str) for name in velocity_datasets)
+        ):
+            raise ValueError("velocity_datasets must specify three dataset names.")
+        if (
+            not isinstance(block_size, (tuple, list))
+            or len(block_size) != 3
+            or any(
+                isinstance(length, (bool, np.bool_))
+                or not isinstance(length, (int, np.integer))
+                or length < 1
+                for length in block_size
             )
-            vy = block_reduce(vy * density, (3, 3, 3), np.sum) / block_reduce(
-                density, (3, 3, 3), np.sum
-            )
-            vz = block_reduce(vz * density, (3, 3, 3), np.sum) / block_reduce(
-                density, (3, 3, 3), np.sum
-            )
-            density = block_reduce(density, (3, 3, 3), np.mean)
+        ):
+            raise ValueError("block_size must contain three positive integers.")
+        if phyinfo is not None and not isinstance(phyinfo, dict):
+            raise ValueError("Physical information must be a dictionary")
+
+        metadata = {} if phyinfo is None else phyinfo.copy()
+        metadata["axis_order"] = axis_order
+        block_size = tuple(int(length) for length in block_size)
+        reduce_grid = block_size != (1, 1, 1)
+        with h5py.File(file_load_path, "r") as f:
+            density_source = f[density_dataset]
+            if (
+                not isinstance(density_source, h5py.Dataset)
+                or density_source.ndim != 3
+                or any(length == 0 for length in density_source.shape)
+                or density_source.dtype.kind not in "buif"
+            ):
+                raise ValueError("The density dataset must be a nonempty real 3D array.")
+            original_shape = tuple(density_source.shape[axis] for axis in axes)
+            if not allow_partial_blocks and any(
+                length % block for length, block in zip(original_shape, block_size)
+            ):
+                raise ValueError("block_size must divide the original grid along each axis.")
             if mask is not None:
-                mask = block_reduce(mask, (3, 3, 3), np.sum) > 0
-        kwargs["file_load_path"] = file_load_path
-        # delete phyinfo from kwargs
-        kwargs.pop("phyinfo", None)
-        return SimCube(density, mask, (vx, vy, vz), phyinfo=phyinfo, **kwargs)
+                if not isinstance(mask, np.ndarray) or mask.dtype != bool:
+                    raise ValueError("Mask must be boolean")
+                if mask.shape != original_shape:
+                    raise ValueError("Mask shape does not match data shape")
+            velocity_sources = tuple(f[name] for name in velocity_datasets)
+            if any(
+                not isinstance(source, h5py.Dataset)
+                or source.shape != density_source.shape
+                or source.dtype.kind not in "buif"
+                for source in velocity_sources
+            ):
+                raise ValueError("Velocity datasets must be real arrays matching the density shape.")
+            if time is not None:
+                metadata["time"] = time
+            elif "time" not in metadata and time_dataset is not None and time_dataset in f:
+                stored_time = np.asarray(f[time_dataset][()])
+                if stored_time.size != 1 or stored_time.dtype.kind not in "fiu":
+                    raise ValueError("The time dataset must contain a single real number.")
+                metadata["time"] = stored_time.reshape(())[()]
+
+            density = density_source[...].transpose(axes)
+            if reduce_grid:
+                sum_dtype = np.float64 if density.dtype.kind in "bui" else density.dtype
+                density_sum = block_reduce(density, block_size, np.sum, func_kwargs={"dtype": sum_dtype})
+                zero_density = density_sum == 0
+            velocities = []
+            for source in velocity_sources:
+                velocity = source[...].transpose(axes)
+                if reduce_grid:
+                    weight_dtype = np.result_type(velocity, density)
+                    if weight_dtype.kind in "bui":
+                        velocity = np.multiply(velocity, density, dtype=np.float64)
+                    elif weight_dtype == velocity.dtype:
+                        np.multiply(velocity, density, out=velocity)
+                    else:
+                        velocity = velocity * density
+                    weighted_sum = block_reduce(velocity, block_size, np.sum)
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        velocity = weighted_sum / density_sum
+                    velocity[zero_density] = 0
+                velocities.append(velocity)
+
+        if reduce_grid:
+            density = block_reduce(density, block_size, np.mean)
+            if mask is not None:
+                mask = block_reduce(mask, block_size, np.any)
+        return SimCube(
+            density,
+            mask,
+            tuple(velocities),
+            phyinfo=metadata,
+            snapshot=snapshot,
+            compute_speedup=reduce_grid,
+            file_load_path=file_load_path,
+            original_shape=original_shape,
+            block_size=block_size,
+        )
 
 
 class CoreCube(MaskCube):
@@ -1667,80 +2609,25 @@ class CoreCube(MaskCube):
                 return False
         return True
 
-    def data(self, threshold: float = -2, dataset_name = "density", return_data_type = "masked") -> np.ndarray:
-        """
-        Get the data (density, vx, Bz, ...) of the mask cube by the threshold.
+    def data(self, threshold: float = -2, dataset_name="density", return_data_type="masked") -> np.ndarray | tuple:
+        """Return a stored density or auxiliary field for the selected mask.
 
         Parameters
         ----------
-        threshold: float, optional
-            The threshold of the mask cube. Default is -2.
-        kwargs: dict
-            The keyword arguments for the function, including:
-            dataset_name: str, optional
-                The name of the dataset. Default is "density". The available
-                datasets are: "density", "Vx", "Vy", "Vz", "Bx", "By", "Bz"
-                and "gravity_potential".
-            return_data_type: str, optional
-                The type of the data to return. Default is "masked".
-                - "subcube": the subcube data.
-                - "masked": the subcube data masked by the ROI and the
-                mask.
-                - "subcube_roi_mask": the subcube data, the ROI, and the mask.
+        threshold : float, optional
+            Mask key, defaulting to -2. Pass None for the largest box.
+        dataset_name : str, optional
+            ``"density"`` or the name of a stored auxiliary field.
+        return_data_type : str, optional
+            ``"subcube"``, ``"masked"`` (the default), or
+            ``"subcube_roi_mask"`` as in `MaskCube.data`.
 
         Returns
         -------
-        data: numpy.ndarray or tuple
-            The data of the mask cube by the threshold.
-            Or the tuple of the data, the ROI, and the mask.
-
+        numpy.ndarray or tuple
+            Selected field or the tuple of the field, ROI, and mask.
         """
-
-        if dataset_name not in self._extra_data.keys() and dataset_name != "density":
-            raise ValueError(f"The dataset name {dataset_name} is not in the extra data.")
-        
-        if (threshold is not None) and (threshold not in self.thresholds):
-            raise ValueError("The threshold is not in the thresholds.")
-
-        if dataset_name == "density":
-            return super().data(threshold=threshold, return_data_type=return_data_type)
-        else:
-            if threshold is None:
-                if return_data_type == "subcube":
-                    return self._extra_data[dataset_name]
-                elif return_data_type == "masked":
-                    return (
-                        self._extra_data[dataset_name]
-                        * self._mask
-                        * self.masks[self._get_threshold_of_largest_subcube()]
-                    )
-                elif return_data_type == "subcube_roi_mask":
-                    return (
-                        self._extra_data[dataset_name],
-                        self._mask,
-                        self.masks[self._get_threshold_of_largest_subcube()],
-                    )
-            else:
-                refpoint = self._pixel_coordinate_in_subcube(self.refpoints[threshold])
-                shape = self.masks[threshold].shape
-                data = self._extra_data[dataset_name][
-                    refpoint[0] : refpoint[0] + shape[0],
-                    refpoint[1] : refpoint[1] + shape[1],
-                    refpoint[2] : refpoint[2] + shape[2],
-                ]
-                roi = self._mask[
-                    refpoint[0] : refpoint[0] + shape[0],
-                    refpoint[1] : refpoint[1] + shape[1],
-                    refpoint[2] : refpoint[2] + shape[2],
-                ]
-                if return_data_type == "subcube":
-                    return data
-                elif return_data_type == "masked":
-                    return data * roi * self.masks[threshold]
-                elif return_data_type == "subcube_roi_mask":
-                    return data, roi, self.masks[threshold]
-                else:
-                    raise ValueError("The return_data_type is not valid.")
+        return super().data(threshold=threshold, dataset_name=dataset_name, return_data_type=return_data_type)
     
     def find_core(
         self,
@@ -1793,13 +2680,9 @@ class CoreCube(MaskCube):
         if parental_threshold is None:
             # will use the most massive core as the parental structure
             parental_threshold = min(self.thresholds[self.thresholds < 0])
-        else:
-            if isinstance(parental_threshold, int|float) and parental_threshold not in self.thresholds:
-                raise ValueError(
-                    "Clump threshold is not in the thresholds. If it has to "
-                    "be a new threshold, please use find_clump() method first."
-                )
-        if isinstance(parental_threshold, int|float):
+        if isinstance(parental_threshold, Real):
+            if parental_threshold not in self.masks:
+                raise ValueError("The parental threshold is not in the thresholds.")
             clump_mask = self.masks[parental_threshold]
             clump_refpoint = self.refpoints[parental_threshold]
         elif parental_threshold == "top10":
@@ -1807,6 +2690,8 @@ class CoreCube(MaskCube):
             # |target_mass| > 2
             clump_mask = np.ones_like(self.masks[-2])
             clump_refpoint = self.refpoints[-2]
+        else:
+            raise ValueError("The parental threshold must be a number or 'top10'.")
             
         # data_refpoint = self.refpoints[self._get_threshold_of_largest_subcube()]
         # relative_coord = MaskCube._compute_relative_coord(
@@ -1861,17 +2746,30 @@ class CoreCube(MaskCube):
             gaussian_sigma: float, optional
                 The sigma of the Gaussian filter to smooth the data. Default is 2.
                 It is used to smooth the clump mask before finding the core.
+            - clump_threshold: float, optional
+                Density threshold of the current clump. The default is 530.48151.
+            - previous_file_load_path, axis_order, density_dataset,
+              velocity_datasets, time_dataset:
+                Snapshot settings as in MaskCube.get_previous_structure.
 
         Returns
         -------
-        corecube : CoreCube or None
-            The CoreCube instance of the previous core structure if found,
+        corecube : CoreCube or dict
+            The previous core if found, or the result of the failed search.
         """
         # still locate at the peak density
         # invserse corecube + enlarged box == clump in the previous snapshot
         # find 2 solar mass core within the clump, relaxing the isolation condition
         
-        maskcube = current_clump.get_previous_structure(time_step = time_step)
+        snapshot_options = {
+            name: kwargs[name] for name in (
+                "previous_file_load_path", "axis_order", "density_dataset",
+                "velocity_datasets", "time_dataset"
+            ) if name in kwargs
+        }
+        if "clump_threshold" in kwargs:
+            snapshot_options["threshold"] = kwargs["clump_threshold"]
+        maskcube = current_clump.get_previous_structure(time_step=time_step, **snapshot_options)
         # find previous core in the maskcube without the isolation condition
         res_dict = maskcube.find_core(
             target_mass=threshold,  # 2 solar mass core
@@ -1885,10 +2783,11 @@ class CoreCube(MaskCube):
             gaussian_sigma = kwargs.get("gaussian_sigma", 2)
             trial_times = kwargs.get("trial_times", 3)
             for _ in range(trial_times): # 3 times to try
-                maskcube = current_clump.get_previous_structure(time_step = time_step, 
-                                                                enlarge_region=enlarge_region,
-                                                                gaussian_sigma=gaussian_sigma)
-                maskcube.find_core(
+                maskcube = current_clump.get_previous_structure(
+                    time_step=time_step, enlarge_region=enlarge_region,
+                    gaussian_sigma=gaussian_sigma, **snapshot_options
+                )
+                res_dict = maskcube.find_core(
                     target_mass=threshold,  # 2 solar mass core
                     isolated = False
                 )
@@ -1923,7 +2822,7 @@ class CoreCube(MaskCube):
         Parameters
         ----------
         threshold : float, optional
-            The threshold of the structure to get the previous one, by default 530.48151 Msun/pc^3.
+            The mass threshold of the core, by default -2.
         time_step : float, optional
             The time step to get the previous structure, by default 4.
         **kwargs : dict
@@ -1932,6 +2831,12 @@ class CoreCube(MaskCube):
                 The enlarge region of the previous structure, by default 0.
             - gaussian_sigma: float, optional
                 The sigma of the Gaussian filter to smooth the mask, by default 2.
+            - previous_file_load_path, axis_order, density_dataset,
+              velocity_datasets, time_dataset:
+                Snapshot settings as in MaskCube.get_previous_structure.
+            - extra_datasets: dict, optional
+                Output fields mapped to HDF5 datasets. The default reads
+                ZEUS magnetic fields and gravitational potential.
 
 
         Notes
@@ -1942,128 +2847,67 @@ class CoreCube(MaskCube):
         original data (960^3). More details see the `predict_next_position` method in
         `SimCube` class.
         """
-        if threshold not in self.thresholds:
-            raise ValueError("The threshold is not in the thresholds.")
+        return self._get_previous_core(threshold, time_step, kwargs)
 
-        enlarge_region = kwargs.get("enlarge_region", 0)
-        gaussian_sigma = kwargs.get("gaussian_sigma", 2)
-        
-        # load previous data cube
-        def _previous_file_path(file_path):
-            # file_path = self.file_load_path in format of "/path/to/hdfaa.012"
-            # return "/path/to/hdfaa.011", note last is hdfaa.{snap:03d}
-            file_path = file_path.split(".")
-            file_path[-1] = f"{int(file_path[-1])-1:03d}"
-            return ".".join(file_path)
+    def get_previous_core_current_velocity(self, threshold=-2, time_step=4, **kwargs) -> "CoreCube | None":
+        """Trace a stored core backward using the current snapshot's velocity.
 
-        file_load_path = _previous_file_path(self.file_load_path)
+        Parameters
+        ----------
+        threshold : float, optional
+            Threshold identifying the stored mask to trace.
+        time_step : float, optional
+            Multiplier that converts velocity to displacement in pixels.
+        **kwargs : dict
+            Snapshot format and tracing options as in `get_previous_core`.
+            ``max_box_voxels`` limits the size of the output box. Pass
+            ``tracers`` from `seed_tracers` to carry continuous positions.
+            They use velocities from the containing cell by default.
+            ``interpolate_velocity=True`` uses trilinear interpolation of
+            velocity fields sampled at cell centers.
 
-        # ! here the dataset name is hard coded, need to be changed
+        Returns
+        -------
+        CoreCube or None
+            The traced core with fields sampled from the previous snapshot,
+            or None when its box exceeds `max_box_voxels`.
 
-        with h5py.File(file_load_path, "r") as f:
-            prev_den = f["gas_density"][...].T
-            prev_vx = f["i_velocity"][...].T
-            prev_vy = f["j_velocity"][...].T
-            prev_vz = f["k_velocity"][...].T
-            prev_Bx = f["i_mag_field"][...].T
-            prev_By = f["j_mag_field"][...].T
-            prev_Bz = f["k_mag_field"][...].T
-            prev_Gp = f["grav_pot"][...].T
-            prev_t = f["time"][0]
+        Notes
+        -----
+        The tracer uses stored Vx, Vy and Vz where they cover its sampling
+        region. Otherwise the velocity components are read from the current
+        snapshot. The separate particle state is advanced only when a
+        predecessor is returned.
+        """
+        return self._get_previous_core(threshold, time_step, kwargs, current_velocity=True)
 
-        assert prev_den.shape == prev_vx.shape == prev_vy.shape == prev_vz.shape
-        assert prev_den.shape == self.original_shape
-        mask = self.masks[threshold]
-        refpoint = self.refpoints[threshold]
-        # get coordinates of masked region ( true values in mask)
-        coord = np.argwhere(mask) + np.array(refpoint)
-        previous_coord = np.zeros_like(coord, dtype=np.float64)
-        for i, c in enumerate(coord):
-            # deal with periodic boundary
-            cx = c[0] if c[0] < self.original_shape[0] else c[0] - self.original_shape[0]
-            cy = c[1] if c[1] < self.original_shape[1] else c[1] - self.original_shape[1]
-            cz = c[2] if c[2] < self.original_shape[2] else c[2] - self.original_shape[2]
-            previous_coord[i] = coord[i] - time_step * np.array(
-                [
-                    prev_vx[cx, cy, cz],
-                    prev_vy[cx, cy, cz],
-                    prev_vz[cx, cy, cz],
-                ]
-            )
-        min_values = np.min(previous_coord, axis=0)
-        max_values = np.max(previous_coord, axis=0)
-        min_rounded = np.round(min_values).astype(int) - enlarge_region
-        max_rounded = np.round(max_values).astype(int) + enlarge_region
-
-        prev_refpoint = np.array(min_rounded, dtype=int)
-        prev_shape = tuple(max_rounded - min_rounded + 1)
-        
-        prev_mask = np.zeros(prev_shape, dtype=np.float32)
-        previous_coord = np.round(previous_coord).astype(int)
-        for c in previous_coord:
-            prev_mask[tuple(c - np.array(prev_refpoint))] = 1.0
-        # increase the robustness by removing small holes
-        # prev_mask = remove_small_holes(prev_mask, area_threshold=64, out=prev_mask)
-        # refpoint should be between 0 and original_shape - 1
-        for i in range(3):
-            if prev_refpoint[i] < 0:
-                prev_refpoint[i] += self.original_shape[i]
-            elif prev_refpoint[i] >= self.original_shape[i]:
-                prev_refpoint[i] -= self.original_shape[i]
-        prev_data = MaskCube.get_subcube_from_rawcube(
-            prev_refpoint, prev_shape, prev_den, periodic_boundary=True
+    def _get_previous_core(self, threshold, time_step, options, *, current_velocity=False):
+        extra_datasets = options.get(
+            "extra_datasets",
+            {"Bx": "i_mag_field", "By": "j_mag_field", "Bz": "k_mag_field", "Gp": "grav_pot"},
         )
-        # smooth the data mask
-        prev_mask = gaussian_filter(prev_mask, sigma=gaussian_sigma) > 0.1
-        prev_mask = prev_mask.astype(bool)
-        
-        # update phyinfo for previous structure, only update time, others keep the same
-        prev_phyinfo = self.phyinfo.copy()
-        prev_phyinfo["time"] = prev_t
-        # if prev_phyinfo has "head_node" key, keep it the same; if not, set it to the self's node
-        if "head_node" not in self.phyinfo:
-            prev_phyinfo["head_node"] = (self.snapshot, self.internal_id)
-        
-        # prepare the extra data
-        prev_extra_data = {
-            "Vx": MaskCube.get_subcube_from_rawcube(
-                prev_refpoint, prev_shape, prev_vx, periodic_boundary=True
-            ),
-            "Vy": MaskCube.get_subcube_from_rawcube(
-                prev_refpoint, prev_shape, prev_vy, periodic_boundary=True
-            ),
-            "Vz": MaskCube.get_subcube_from_rawcube(
-                prev_refpoint, prev_shape, prev_vz, periodic_boundary=True
-            ),
-            "Bx": MaskCube.get_subcube_from_rawcube(
-                prev_refpoint, prev_shape, prev_Bx, periodic_boundary=True
-            ),
-            "By": MaskCube.get_subcube_from_rawcube(
-                prev_refpoint, prev_shape, prev_By, periodic_boundary=True
-            ),
-            "Bz": MaskCube.get_subcube_from_rawcube(
-                prev_refpoint, prev_shape, prev_Bz, periodic_boundary=True
-            ),
-            "Gp": MaskCube.get_subcube_from_rawcube(
-                prev_refpoint, prev_shape, prev_Gp, periodic_boundary=True
-            ),
-        }
-        
-        output = CoreCube(
-            prev_data,
-            prev_extra_data,
-            np.ones_like(prev_mask, dtype=bool),
-            {threshold: prev_mask},
-            {threshold: tuple(prev_refpoint)},
-            internal_id=-int(
-                abs(self.internal_id)
-            ),  # negative internal_id for previous structure
-            snapshot=self.snapshot - 1,  # previous snapshot
-            phyinfo=prev_phyinfo,
-            file_load_path=file_load_path,
+        traced = self._trace_previous_region(
+            threshold, time_step, options, extra_datasets, current_velocity=current_velocity
+        )
+        if traced is None:
+            return None
+        data, extras, mask, refpoint, phyinfo, path, positions = traced
+        phyinfo.setdefault("head_node", (self.snapshot, self.internal_id))
+        previous = CoreCube(
+            data,
+            extras,
+            None,
+            {threshold: mask},
+            {threshold: refpoint},
+            internal_id=-abs(int(self.internal_id)),
+            snapshot=None if self.snapshot is None else self.snapshot - 1,
+            phyinfo=phyinfo,
+            file_load_path=path,
             original_shape=self.original_shape,
         )
-        return output
+        if positions is not None:
+            options["tracers"].positions = positions
+        return previous
 
     def update_data_mask(
         self, new_data, new_extra_data, new_ROI, new_threshold, new_mask, new_refpoint
@@ -2079,23 +2923,30 @@ class CoreCube(MaskCube):
             new_data, new_ROI, new_threshold, new_mask, new_refpoint
         )
         
-    # ! unfinished TODO, slow, consider speed up
-    def get_extra_data_from_h5(self, threshold):
-        """
-        Get the extra data from the h5 file by the threshold.
+    def get_extra_data_from_h5(self, threshold, *, axis_order=None):
+        """Add the ZEUS velocity, magnetic field, and potential to this core.
+
+        Parameters
+        ----------
+        threshold : float
+            Key of the stored mask defining the periodic XYZ crop.
+        axis_order : str, optional
+            Storage order of the snapshot fields. Defaults to the order
+            recorded in ``phyinfo`` or historical ZEUS ZYX.
         """
         if threshold not in self.thresholds:
             raise ValueError(
                 f"The threshold {threshold} is not in the thresholds: {self.thresholds}"
             )
-        Vx = self.get_specific_subcube(threshold, dataset_name="i_velocity")
-        Vy = self.get_specific_subcube(threshold, dataset_name="j_velocity")
-        Vz = self.get_specific_subcube(threshold, dataset_name="k_velocity")
-        Bx = self.get_specific_subcube(threshold, dataset_name="i_mag_field")
-        By = self.get_specific_subcube(threshold, dataset_name="j_mag_field")
-        Bz = self.get_specific_subcube(threshold, dataset_name="k_mag_field")
-        Gp = self.get_specific_subcube(threshold, dataset_name="grav_pot")
-        extra_data = {"Vx": Vx, "Vy": Vy, "Vz": Vz, "Bx": Bx, "By": By, "Bz": Bz, "Gp": Gp}
+        fields = {
+            "Vx": "i_velocity", "Vy": "j_velocity", "Vz": "k_velocity",
+            "Bx": "i_mag_field", "By": "j_mag_field", "Bz": "k_mag_field",
+            "Gp": "grav_pot",
+        }
+        extra_data = {
+            name: self.get_specific_subcube(threshold, dataset_name=dataset, axis_order=axis_order)
+            for name, dataset in fields.items()
+        }
         self._extra_data.update(extra_data)
 
     def dump(self, file_path):
@@ -2104,6 +2955,423 @@ class CoreCube(MaskCube):
         """
         with open(file_path, "wb") as f:
             pickle.dump(self, f)
+
+@dataclass(frozen=True)
+class NestedCoreResult:
+    """One peak-anchored fixed-mass search outcome.
+
+    Attributes
+    ----------
+    path : pathlib.Path
+        Input pickle path.
+    core : CoreCube or None
+        New object with both mass masks when a contour was found.
+    status : str
+        Outcome described by `nest_core_batch`.
+    used_snapshot : bool
+        Whether HDF5 data were used.
+    mass : float or None
+        Measured target mass in the input mass units.
+    peak : tuple of int
+        Original peak position in global XYZ cells.
+    search_domain : {'parent_clump', 'raw_density'}
+        Domain where the contour was found or the search ended.
+    """
+
+    path: Path
+    core: CoreCube | None
+    status: str
+    used_snapshot: bool
+    mass: float | None
+    peak: tuple[int, int, int]
+    search_domain: str = "raw_density"
+
+
+def _nested_peak_contour(data, seed, periodic, target, tolerance, floor, voxel_volume, source, grow, domain=None):
+    """Search representable density levels with a fixed peak and open crop faces."""
+    peak = data[seed]
+    if not np.isfinite(peak) or peak <= floor:
+        return "no_contour", None, None
+    # A larger contour must include every source voxel.
+    if grow:
+        source_density = data[source]
+        if not np.isfinite(source_density).all() or np.any(source_density <= floor):
+            return "no_contour", None, None
+        peak = min(peak, source_density.min())
+    valid = np.isfinite(data) & (data > floor)
+    if domain is not None:
+        valid &= domain
+    mass_min, mass_max = target * (1 - tolerance), target * (1 + tolerance)
+    source_count = len(source[0])
+    dtype = data.dtype.type
+    floating = data.dtype.kind == "f"
+    if floating:
+        low = dtype(floor)
+        if float(low) <= floor:
+            low = np.nextafter(low, dtype(np.inf))
+        high = peak
+    else:
+        low, high = int(floor) + 1, int(peak)
+
+    def evaluate(level):
+        foreground = valid & (data >= level)
+        if any(periodic):
+            labels, _ = _tag_binary_cube(foreground, periodic, connectivity=26)
+        else:
+            labels = cc3d.connected_components(foreground, connectivity=26)
+        mask = labels == labels[seed]
+        del labels
+        mass = float(data[mask].sum(dtype=np.float64) * voxel_volume)
+        shared = np.count_nonzero(mask[source])
+        if mass > mass_max or (not grow and shared != np.count_nonzero(mask)):
+            return "large", None, None
+        if _touches_open_face(mask, periodic):
+            return "clipped", None, None
+        if mass < mass_min or (grow and shared != source_count):
+            return "small", None, None
+        return "found", mask, mass
+
+    first = evaluate(low)
+    if first[0] == "found":
+        return first
+    if first[0] == "small":
+        return "no_contour", None, None
+    if low == high:
+        return first if first[0] == "clipped" else ("no_contour", None, None)
+    last = evaluate(high)
+    if last[0] in ("found", "clipped"):
+        return last
+    if last[0] == "large":
+        return "no_contour", None, None
+
+    # A clipped contour can only gain voxels outside the window. Search
+    # above it for a closed solution before requesting a larger window.
+    low_status, high_status = first[0], last[0]
+    while low < high:
+        middle = dtype(float(low) + (float(high) - float(low)) / 2) if floating else (low + high) // 2
+        if not low < middle < high:
+            break
+        trial = evaluate(middle)
+        if trial[0] == "found":
+            return trial
+        if trial[0] in ("large", "clipped"):
+            low = middle
+            low_status = trial[0]
+        else:
+            high = middle
+            high_status = trial[0]
+    return ("clipped" if "clipped" in (low_status, high_status) else "no_contour"), None, None
+
+
+def _touches_open_face(mask, periodic):
+    """Check only the faces whose opposite face is outside the known window."""
+    return any(mask.take(0, axis=axis).any() or mask.take(-1, axis=axis).any()
+               for axis, wraps in enumerate(periodic) if not wraps)
+
+
+def _nested_contour_in_window(data, seed, periodic, target, tolerance, floor, voxel_volume, source, grow,
+                              parent_connectivity):
+    """Certify the target contour within an optional lower-density parent."""
+    args = (data, seed, periodic, target, tolerance, floor, voxel_volume, source, grow)
+    if parent_connectivity is None:
+        return _nested_peak_contour(*args)
+    foreground = np.isfinite(data) & (data > floor)
+    if not foreground[seed]:
+        return "no_contour", None, None
+    if any(periodic):
+        parents, _ = _tag_binary_cube(foreground, periodic, connectivity=parent_connectivity)
+    else:
+        parents = cc3d.connected_components(foreground, connectivity=parent_connectivity)
+    parent = parents == parents[seed]
+    del foreground, parents
+    if _touches_open_face(parent, periodic):
+        status, mask, mass = _nested_peak_contour(*args)
+        if status == "found" and np.all(parent[mask]):
+            return status, mask, mass
+        return "clipped", None, None
+    return _nested_peak_contour(*args, domain=parent)
+
+
+class _NestedSnapshot:
+    """Share lazily loaded density tiles across nested searches in one frame."""
+
+    def __init__(self, dataset, axes, grid):
+        if (not isinstance(dataset, h5py.Dataset) or dataset.ndim != 3
+                or tuple(dataset.shape[axis] for axis in axes) != grid
+                or dataset.dtype.kind not in "iuf"):
+            raise ValueError("The density dataset must be real and match the original XYZ grid.")
+        self.dataset, self.axes, self.grid = dataset, axes, grid
+        backing = dataset.chunks or (8, 32, min(256, dataset.shape[2]))
+        self.tile_shape = tuple(min(length, backing[axis]) for length, axis in zip(grid, axes))
+        self.tiles = {}
+
+    def read_field(self, name, origin, shape):
+        """Read an output field using the same wrapped grid as its density."""
+        field = self.dataset.file[name]
+        if field.id == self.dataset.id:
+            return self.read(origin, shape)
+        return _read_h5_subcube(field, origin, shape, self.axes, self.grid)
+
+    def read(self, origin, shape):
+        """Assemble an XYZ window using the shared periodic slice geometry."""
+        data = np.empty(shape, dtype=self.dataset.dtype)
+        for slab in product(*_periodic_slices(origin, shape, self.grid)):
+            destination, source = zip(*slab)
+            ranges = (range(part.start // step, (part.stop - 1) // step + 1)
+                      for part, step in zip(source, self.tile_shape))
+            for key in product(*ranges):
+                lower = tuple(i * n for i, n in zip(key, self.tile_shape))
+                if key not in self.tiles:
+                    size = tuple(min(n, limit - lo) for n, limit, lo in zip(self.tile_shape, self.grid, lower))
+                    self.tiles[key] = _read_h5_subcube(self.dataset, lower, size, self.axes, self.grid)
+                tile = self.tiles[key]
+                starts = tuple(max(lo, part.start) for lo, part in zip(lower, source))
+                stops = tuple(min(lo + n, part.stop) for lo, n, part in zip(lower, tile.shape, source))
+                take = tuple(slice(a - lo, b - lo) for a, b, lo in zip(starts, stops, lower))
+                put = tuple(slice(a - part.start + out.start, b - part.start + out.start)
+                            for a, b, part, out in zip(starts, stops, source, destination))
+                data[put] = tile[take]
+        return data
+
+
+def _nest_saved_core(cube, path, get_snapshot, options):
+    """Test the stored box, then expand around the original mask as needed."""
+    target, source_mass, tolerance, floor, parent_connectivity, fallback_floor, limit, extras = options
+    source_key = -source_mass
+    grid = tuple(map(int, cube.original_shape))
+    source_origin = cube.refpoints[source_key]
+    saved_key = cube._get_threshold_of_largest_subcube()
+    saved_origin = tuple(map(int, cube.refpoints[saved_key]))
+    data, saved_roi, _ = cube.data(None, return_data_type="subcube_roi_mask")
+    saved_shape = data.shape
+    if any(length > period for length, period in zip(saved_shape, grid)):
+        raise ValueError(f"The saved box in {path} spans more than one period.")
+    source_points = tuple((local + int(start) - lo) % period for local, start, lo, period in
+                          zip(np.nonzero(cube.masks[source_key]), source_origin, saved_origin, grid))
+    if any(np.any(points >= n) for points, n in zip(source_points, saved_shape)):
+        raise ValueError(f"The source mask in {path} lies outside its saved box.")
+    in_roi = saved_roi[source_points]
+    source_points = tuple(points[in_roi] for points in source_points)
+    densities = data[source_points]
+    positive = np.isfinite(densities) & (densities > 0)
+    if not positive.any():
+        raise ValueError(f"The source mask in {path} has no finite positive-density peak.")
+    peak_index = np.argmax(np.where(positive, densities, -np.inf))
+    seed_local = tuple(int(points[peak_index]) for points in source_points)
+    peak = tuple((a + b) % n for a, b, n in zip(saved_origin, seed_local, grid))
+    pixel_length = cube.phyinfo["pixel_size"]
+    if not isfinite(pixel_length) or pixel_length <= 0:
+        raise ValueError(f"The saved pixel_size must be positive and finite in {path}.")
+    voxel_volume = float(pixel_length) ** 3
+    offset = (0, 0, 0)
+    shape = saved_shape
+    origin = saved_origin
+    snapshot = None
+    max_shape = tuple(max(1, n // 3) for n in grid)
+    needs_density = not saved_roi.all()
+    search_domain = "parent_clump" if parent_connectivity is not None else "raw_density"
+
+    while True:
+        source = tuple(points - start for points, start in zip(source_points, offset))
+        seed = tuple(point - lo for point, lo in zip(seed_local, offset))
+        periodic = tuple(n == total for n, total in zip(shape, grid))
+        if needs_density:
+            status = "clipped"
+        else:
+            status, mask, mass = _nested_contour_in_window(
+                data, seed, periodic, target, tolerance, floor, voxel_volume, source, target > source_mass,
+                parent_connectivity,
+            )
+        if status == "found":
+            break
+        wider = shape if needs_density else tuple(
+            min(cap, n + 2 * max(4, n // 4)) for n, cap in zip(shape, max_shape)
+        )
+        at_limit = (
+            any(n > cap for n, cap in zip(shape, max_shape))
+            or (limit is not None and prod(wider) > limit)
+            or (not needs_density and wider == shape)
+        )
+        if search_domain == "parent_clump" and (status == "no_contour" or (at_limit and not needs_density)):
+            search_domain = "raw_density"
+            parent_connectivity = None
+            floor = fallback_floor
+            continue
+        if status != "clipped":
+            return NestedCoreResult(path, None, status, snapshot is not None, None, peak, search_domain)
+        if at_limit:
+            return NestedCoreResult(path, None, "window_limit", snapshot is not None, None, peak, search_domain)
+        if snapshot is None:
+            snapshot = get_snapshot(cube)
+            if snapshot is None:
+                return NestedCoreResult(path, None, "missing_snapshot", False, None, peak, search_domain)
+        if wider != shape:
+            offset = tuple(a - (new - old) // 2 for a, new, old in zip(offset, wider, shape))
+            shape = wider
+            origin = tuple(a + b for a, b in zip(saved_origin, offset))
+        data = snapshot.read(origin, shape)
+        needs_density = False
+
+    extents = [np.flatnonzero(mask.any(axis=tuple(i for i in range(3) if i != axis))) for axis in range(3)]
+    lower = tuple(min(int(span[0]), -start) for span, start in zip(extents, offset))
+    upper = tuple(max(int(span[-1]) + 1, size - start) for span, size, start in zip(extents, saved_shape, offset))
+    keep = tuple(slice(a, b) for a, b in zip(lower, upper))
+    output_origin = tuple((a + b) % n for a, b, n in zip(origin, lower, grid))
+    output_shape = tuple(b - a for a, b in zip(lower, upper))
+    old_mask = np.zeros(output_shape, dtype=bool)
+    old_mask[tuple(points - lo for points, lo in zip(source, lower))] = True
+    extra_fields = {}
+    saved_lower = tuple(a + b for a, b in zip(offset, lower))
+    if all(0 <= a and a + size <= n for a, size, n in zip(saved_lower, output_shape, saved_shape)):
+        slices = tuple(slice(a, a + n) for a, n in zip(saved_lower, output_shape))
+        extra_fields.update({name: np.ascontiguousarray(values[slices]) for name, values in cube._extra_data.items()})
+    requested = {alias: name for alias, name in extras.items() if alias not in extra_fields}
+    if requested:
+        snapshot = snapshot or get_snapshot(cube)
+        if snapshot is None:
+            return NestedCoreResult(path, None, "missing_snapshot", False, None, peak, search_domain)
+        for alias, name in requested.items():
+            extra_fields[alias] = snapshot.read_field(name, output_origin, output_shape)
+    phyinfo = dict(
+        cube.phyinfo, nested_peak=peak, nested_source_mass=source_mass, nested_target_mass=target,
+        nested_search_domain=search_domain,
+    )
+    if snapshot is not None:
+        phyinfo["axis_order"] = "".join("xyz"[axis] for axis in np.argsort(snapshot.axes))
+    output = CoreCube(
+        np.ascontiguousarray(data[keep]), extra_fields, None,
+        {source_key: old_mask, -target: np.ascontiguousarray(mask[keep])},
+        {source_key: output_origin, -target: output_origin}, cube.internal_id,
+        snapshot=cube.snapshot, phyinfo=phyinfo,
+        file_load_path=cube.file_load_path if snapshot is None else snapshot.dataset.file.filename,
+        original_shape=grid,
+    )
+    return NestedCoreResult(path, output, "found", snapshot is not None, mass, peak, search_domain)
+
+
+def nest_core_batch(
+    target_list, h5_list=None, *, target_mass, source_mass=2.0, mass_tolerance=0.05,
+    density_floor=0.0, parent_connectivity=None, fallback_density_floor=0.0,
+    density_dataset="gas_density", axis_order=None,
+    max_box_voxels=None, extra_datasets=None,
+):
+    """Yield nested fixed-mass cores at the peaks of saved CoreCube pickles.
+
+    Parameters
+    ----------
+    target_list : iterable of path-like or mapping
+        Saved core pickle paths with a ``snapNNN`` filename token, or snapshot
+        numbers mapped to ordered pickle paths.
+    h5_list : mapping of int to path-like, optional
+        Override the HDF5 source by snapshot. Other paths come from the pickle.
+    target_mass, source_mass : float
+        Distinct positive masses in the input mass units. The negative
+        values are the keys of the target and source masks, respectively.
+    mass_tolerance : float, optional
+        Maximum fractional error on the target mass. Defaults to 0.05.
+    density_floor : float, optional
+        Density floor in input density units. With a parent clump search it
+        defines the parent. Otherwise it limits the raw density search.
+    parent_connectivity : {6, 18, 26}, optional
+        First search the peak's parent component at the density floor, using
+        this connectivity. If no contour there qualifies, reuse the same
+        window and peak to search the surrounding raw density.
+    fallback_density_floor : float, optional
+        Minimum density for the raw search after the parent search fails.
+        Defaults to zero. Has no effect when searching raw density directly.
+        Must be no greater than ``density_floor`` for the parent search.
+    density_dataset : str, optional
+        Source density dataset. Defaults to ``"gas_density"``.
+    axis_order : str, optional
+        HDF5 storage order. Defaults to the pickle metadata, or legacy ZYX.
+    max_box_voxels : int, optional
+        Additional limit on the cell count of an HDF5 search window. Each
+        expanded axis is capped at one third of its original grid length
+        (rounded down, at least one cell). The saved box is searched first
+        even if it exceeds the expansion limit.
+    extra_datasets : mapping of str to str, optional
+        Additional output field names mapped to HDF5 dataset names. Stored
+        fields are retained when they already cover the result.
+
+    Yields
+    ------
+    NestedCoreResult
+        The input path, new CoreCube if found, status, whether the snapshot
+        was used, measured target mass, the original peak in XYZ, and the
+        domain where the search ended.
+        Status is ``found``, ``no_contour``, ``missing_snapshot``, or
+        ``window_limit``.
+
+    Notes
+    -----
+    Uses peak-connected 26-neighbor density contours. A larger target must
+    contain the original mask. A smaller target stays inside it. The
+    contour can extend across the original grid's periodic faces. The output
+    keeps the saved box and extends it only as far as the new mask requires.
+    Each required density tile in a snapshot is loaded only once, and the
+    input pickles are streamed one at a time.
+    """
+    for name, value in (("target_mass", target_mass), ("source_mass", source_mass),
+                        ("mass_tolerance", mass_tolerance), ("density_floor", density_floor),
+                        ("fallback_density_floor", fallback_density_floor)):
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real) or not isfinite(value):
+            raise ValueError(f"{name} must be a finite number.")
+    if min(target_mass, source_mass) <= 0 or target_mass == source_mass:
+        raise ValueError("target_mass and source_mass must be positive and different.")
+    if not 0 <= mass_tolerance < 1 or density_floor < 0:
+        raise ValueError("mass_tolerance must be in [0, 1) and density_floor nonnegative.")
+    if parent_connectivity is not None and (
+        not isinstance(parent_connectivity, (int, np.integer)) or parent_connectivity not in (6, 18, 26)
+    ):
+        raise ValueError("parent_connectivity must be 6, 18, 26, or None.")
+    if fallback_density_floor < 0 or (parent_connectivity is not None and fallback_density_floor > density_floor):
+        raise ValueError("fallback_density_floor must be nonnegative and no greater than the parent density_floor.")
+    if max_box_voxels is not None and (type(max_box_voxels) is not int or max_box_voxels < 1):
+        raise ValueError("max_box_voxels must be a positive integer.")
+    if axis_order is not None:
+        h5_axis_permutation(axis_order)
+    h5_list = {} if h5_list is None else h5_list
+    extra_datasets = {} if extra_datasets is None else dict(extra_datasets)
+    if not isinstance(density_dataset, str) or not density_dataset or not all(
+        isinstance(name, str) and name for pair in extra_datasets.items() for name in pair
+    ):
+        raise ValueError("HDF5 dataset names and aliases must be nonempty strings.")
+    options = (target_mass, source_mass, mass_tolerance, density_floor, parent_connectivity,
+               fallback_density_floor, max_box_voxels, extra_datasets)
+    groups = {}
+    if hasattr(target_list, "items"):
+        for snap, paths in target_list.items():
+            groups.setdefault(int(snap), []).extend(map(Path, paths))
+    else:
+        for path in map(Path, target_list):
+            match = re.search(r"snap(\d+)", path.name)
+            if match is None:
+                raise ValueError(f"Group {path} by snapshot explicitly or include a snapNNN filename token.")
+            groups.setdefault(int(match[1]), []).append(path)
+
+    for snap, paths in sorted(groups.items()):
+        with ExitStack() as files:
+            handles, readers = {}, {}
+
+            def get_snapshot(cube):
+                path = Path(h5_list.get(snap, cube.file_load_path)).resolve()
+                if not path.is_file():
+                    return None
+                order = cube.phyinfo.get("axis_order", "zyx") if axis_order is None else axis_order
+                key = path, order, tuple(cube.original_shape)
+                if key not in readers:
+                    if path not in handles:
+                        handles[path] = files.enter_context(h5py.File(path, "r"))
+                    readers[key] = _NestedSnapshot(handles[path][density_dataset], h5_axis_permutation(order), key[2])
+                return readers[key]
+
+            for path in paths:
+                with path.open("rb") as stream:
+                    cube = pickle.load(stream)
+                if not isinstance(cube, CoreCube) or cube.snapshot != snap or -source_mass not in cube.masks:
+                    raise ValueError(f"{path} must contain a CoreCube for snapshot {snap} with a {-source_mass:g} mask.")
+                yield _nest_saved_core(cube, path, get_snapshot, options)
+
 
 # test the class
 if __name__ == "__main__":

@@ -1,0 +1,41 @@
+# Raw-snapshot recipe for the historical 1123/043test paper workflow.
+# Set the snapshot paths for one seed. Numbered snapshots must be consecutive.
+[io-control]
+snapshots = ["snapshots/hdfaa.011", "snapshots/hdfaa.012"]
+output = "paper_raw"
+seed = 1234
+
+[output]
+type = "core"
+
+[input-hdf5-array]
+# ZEUS-MP stores ZYX. CoreFinder arrays and grid coordinates use XYZ.
+axis_order = "zyx"
+density_dataset = "gas_density"
+velocity_datasets = ["i_velocity", "j_velocity", "k_velocity"] # X, Y, Z in pc/Myr
+time_dataset = "time" # Snapshot time in Myr
+
+[physics-info]
+length_unit = "pc"
+time_unit = "Myr"
+density_unit = "Msun/pc^3"
+pixel_size = 0.005 # pc per original grid cell
+
+[finder-criteria]
+density_threshold = 530.48151 # Msun/pc^3
+block_size = [3, 3, 3] # Original cells per bin in XYZ order
+target_mass = 2.0 # Msun
+mass_tolerance = 0.05 # Fraction of target_mass
+snapshot_interval = 0.02 # Myr per snapshot number, fixed for the historical computation
+
+[forward-tracing]
+overlap_core_threshold = 0.1 # Shared fraction of either core's volume
+
+[backward-tracing]
+max_voxels = 64_000_000 # Cells in the traced box on the original grid
+tracers_per_cell = 1
+
+[compute]
+workers = 4
+component_storage = "indices"
+debug_level = 0
