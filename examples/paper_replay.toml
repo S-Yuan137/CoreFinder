@@ -1,0 +1,32 @@
+# Replay the paper archives from their original branch, file-list and overlap data.
+# Resolve relative paths from this file. Optional core_dir, ancestor_dir, and clump_dir
+# paths also copy archived objects and catalogue the supplied positive core masks.
+[io-control]
+output = "paper_replay"
+
+[[io-control.paper_inputs]]
+seed = 1234
+branches = "../../corefinder_back_track_currtV/1234-core_branches-1123.pickle"
+file_list = "../../corefinder_back_track_currtV/compute_bootstrap/full_core_file_list_1234.txt"
+overlaps = "../../corefinder_use3/1234-overlaps"
+
+[[io-control.paper_inputs]]
+seed = 1729
+branches = "../../corefinder_back_track_currtV/1729-core_branches-1123.pickle"
+file_list = "../../corefinder_back_track_currtV/compute_bootstrap/full_core_file_list_1729.txt"
+overlaps = "../../corefinder_use3/1729-overlaps"
+
+[[io-control.paper_inputs]]
+seed = 2890
+branches = "../../corefinder_back_track_currtV/2890-core_branches-1123.pickle"
+file_list = "../../corefinder_back_track_currtV/compute_bootstrap/full_core_file_list_2890.txt"
+overlaps = "../../corefinder_use3/2890-overlaps"
+
+[[io-control.paper_inputs]]
+seed = 7028
+branches = "../../corefinder_back_track_currtV/7028-core_branches-1123.pickle"
+file_list = "../../corefinder_back_track_currtV/compute_bootstrap/full_core_file_list_7028.txt"
+overlaps = "../../corefinder_use3/7028-overlaps"
+
+[output]
+type = "core"

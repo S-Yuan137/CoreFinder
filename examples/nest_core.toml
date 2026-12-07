@@ -1,0 +1,28 @@
+# Find 4 Msun cores around the density peak of each existing 2 Msun core.
+[io-control]
+# Paths are relative to this file. Use one path, a glob, or a list of paths or globs.
+cores = "../runs/core_2msun/core_snap*.pickle"
+# Optional fallback for crops that need expansion. If omitted, use the paths
+# recorded in the pickles. Use a path, glob, list, or snapshot-number-to-path table.
+# snapshots = "../snapshots/hdfaa.*"
+# Preserve the original pickles by writing to a separate, empty directory.
+output = "../runs/core_4msun"
+
+[input-hdf5-array]
+# When omitted, use the axis order recorded in each pickle.
+axis_order = "zyx" # ZEUS-MP storage order. CoreFinder arrays use XYZ.
+density_dataset = "gas_density"
+# Optional mapping from CoreCube field names to HDF5 dataset paths.
+# extra_datasets = {Bx = "i_mag_field", By = "j_mag_field", Bz = "k_mag_field"}
+
+[finder-criteria]
+source_mass = 2.0 # Mass key of the input core, in the same units as target_mass
+target_mass = 4.0 # Input density unit times length unit cubed, Msun in this example
+mass_tolerance = 0.05 # Fraction of target_mass
+density_floor = 530.48151 # Parent clump threshold, or the raw density floor if no parent is requested
+parent_connectivity = 6 # Try the parent clump first, then search the surrounding density as needed
+fallback_density_floor = 0.0 # Density floor outside the parent, in the input density unit
+
+[compute]
+# Each expanded axis is capped at one third of the original grid.
+# max_box_voxels = 16_000_000 # Optional stricter limit on the number of cells
